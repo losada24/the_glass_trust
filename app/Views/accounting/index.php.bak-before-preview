@@ -1,0 +1,141 @@
+<?php
+use App\Models\OrderModel;
+
+/** @var \App\Libraries\QuickBooks $qbo */
+$fmt       = static fn ($d) => $d ? date('M j, Y', strtotime($d)) : '—';
+$connected = $qbo->connected();
+$sandbox   = $qbo->env() === 'sandbox';
+?>
+<?= $this->extend('layouts/dashboard') ?>
+
+<?= $this->section('content') ?>
+<div class="gt-card gt-settings mb-3" style="max-width:none">
+    <div class="gt-settings-grid">
+        <!-- CSV export -->
+        <section class="gt-set-section">
+            <h2 class="gt-set-title"><i class="bi bi-filetype-csv"></i>Export for QuickBooks Online</h2>
+            <p class="text-muted small mb-2">CSV files ready for the QuickBooks Online import. Import the customers first, then the invoices (QuickBooks → New → Import data).</p>
+            <form method="get" autocomplete="off">
+                <div class="row g-2 mb-2">
+                    <div class="col-6">
+                        <label class="form-label" for="exp_from">From</label>
+                        <input type="date" class="form-control" id="exp_from" name="from" value="<?= esc($from) ?>" required>
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label" for="exp_to">To</label>
+                        <input type="date" class="form-control" id="exp_to" name="to" value="<?= esc($to) ?>" required>
+                    </div>
+                </div>
+                <div class="form-check mb-3">
+                    <input class="form-check-input" type="checkbox" id="exp_all" name="all" value="1">
+                    <label class="form-check-label" for="exp_all">Customers: every active client (not only those with orders in the dates)</label>
+                </div>
+                <div class="d-flex flex-wrap gap-2">
+                    <button type="submit" class="btn btn-outline-secondary" formaction="<?= site_url('accounting/export/customers') ?>"><i class="bi bi-people me-1"></i>Customers CSV</button>
+                    <button type="submit" class="btn btn-gt" formaction="<?= site_url('accounting/export/invoices') ?>"><i class="bi bi-receipt me-1"></i>Invoices CSV</button>
+                </div>
+                <div class="form-text mt-2">Invoices: orders created in the dates (cancelled ones are left out), one row per line, numbered like the order. Each line uses the product/service “<?= esc($qbo->itemName()) ?>”.</div>
+            </form>
+        </section>
+
+        <!-- Connection -->
+        <section class="gt-set-section">
+            <h2 class="gt-set-title"><i class="bi bi-plug"></i>QuickBooks Online connection</h2>
+            <?php if ($connected): ?>
+                <p class="mb-2"><span class="badge gt-st gt-st-approved"><i class="bi bi-check-circle me-1"></i>Connected</span>
+                    <?php if ($sandbox): ?><span class="badge gt-st gt-st-requested ms-1">Sandbox</span><?php endif ?></p>
+                <p class="mb-1"><strong><?= esc($qbo->companyName() ?: 'QuickBooks company') ?></strong></p>
+                <p class="text-muted small mb-0">Send orders below as invoices, straight to QuickBooks.</p>
+            <?php else: ?>
+                <p class="mb-2"><span class="badge gt-st gt-st-draft"><i class="bi bi-circle me-1"></i>Not connected</span></p>
+                <p class="text-muted small mb-2">Optional: with a connection, orders can be sent to QuickBooks one by one without a CSV.</p>
+            <?php endif ?>
+            <?php if ($isAdmin): ?>
+                <a href="<?= site_url('settings#quickbooks') ?>" class="btn btn-light btn-sm mt-2"><i class="bi bi-sliders me-1"></i>Settings → QuickBooks</a>
+            <?php endif ?>
+        </section>
+    </div>
+</div>
+
+<?php if ($connected && $orders): ?>
+<div data-gt-datatable>
+    <div class="gt-toolbar">
+        <div class="gt-search gt-dt-search">
+            <i class="bi bi-search"></i>
+            <input type="search" placeholder="Search orders: order #, PO, customer, QuickBooks status…" autocomplete="off" spellcheck="false" aria-label="Search orders">
+            <kbd class="gt-kbd" title="Press / to search">/</kbd>
+            <button type="button" class="gt-search-clear" aria-label="Clear search" hidden><i class="bi bi-x-lg"></i></button>
+        </div>
+        <label class="gt-dt-lengthbox">Show
+            <select class="form-select form-select-sm gt-dt-length">
+                <option value="10" selected>10</option><option value="25">25</option><option value="50">50</option><option value="100">100</option><option value="0">All</option>
+            </select>
+        </label>
+    </div>
+
+    <div class="gt-card p-0 table-responsive" style="max-width:none">
+        <table class="table table-hover align-middle gt-dt-table">
+            <thead class="table-light">
+                <tr>
+                    <th data-sort="text">Order</th>
+                    <th data-sort="text">PO</th>
+                    <th data-sort="text">Customer</th>
+                    <th data-sort="text">Created</th>
+                    <th data-sort="num" class="text-end">Total</th>
+                    <th data-sort="text">Status</th>
+                    <th data-sort="text">QuickBooks</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody>
+            <?php foreach ($orders as $o):
+                $l = $links[(int) $o['id']] ?? null; ?>
+                <tr>
+                    <td class="text-nowrap fw-semibold"><a href="<?= site_url("orders/{$o['id']}") ?>" class="gt-po"><?= esc($o['order_number']) ?></a></td>
+                    <td class="text-nowrap"><?= esc($o['po_number']) ?></td>
+                    <td class="text-nowrap"><?= esc($o['client_name']) ?><?php if ($o['client_company']): ?> <span class="text-muted small"><?= esc($o['client_company']) ?></span><?php endif ?></td>
+                    <td class="text-nowrap" data-sort="<?= esc($o['created_at']) ?>"><?= $fmt($o['created_at']) ?></td>
+                    <td class="text-end fw-semibold text-nowrap" data-sort="<?= (float) $o['total'] ?>">$<?= number_format((float) $o['total'], 2) ?></td>
+                    <td><?= OrderModel::badge($o['status']) ?></td>
+                    <td>
+                        <?php if (! $l): ?>
+                            <span class="text-muted small">Not sent</span>
+                        <?php elseif ($l['status'] === 'error'): ?>
+                            <span class="badge gt-st gt-st-rejected" title="<?= esc($l['error'], 'attr') ?>"><i class="bi bi-exclamation-triangle me-1"></i>Error</span>
+                            <?php if ($l['qbo_id']): ?><div class="small text-muted">Invoice <?= esc($l['doc_number']) ?> sent before</div><?php endif ?>
+                            <div class="small text-danger text-wrap" style="max-width:22rem"><?= esc($l['error']) ?></div>
+                        <?php else: ?>
+                            <span class="badge gt-st gt-st-approved"><i class="bi bi-check-circle me-1"></i>Invoice <?= esc($l['doc_number']) ?></span>
+                            <div class="small text-muted"><?= $fmt($l['updated_at']) ?></div>
+                        <?php endif ?>
+                    </td>
+                    <td class="text-end text-nowrap">
+                        <?php if ($o['status'] !== 'cancelled'): ?>
+                        <form method="post" action="<?= site_url("accounting/orders/{$o['id']}/send") ?>" class="d-inline">
+                            <?= csrf_field() ?>
+                            <button type="submit" class="btn btn-sm <?= $l && $l['qbo_id'] ? 'btn-outline-secondary' : 'btn-gt' ?>" title="<?= $l && $l['qbo_id'] ? 'Update the invoice in QuickBooks' : 'Send to QuickBooks as an invoice' ?>">
+                                <i class="bi bi-send me-1"></i><?= $l && $l['qbo_id'] ? 'Update' : 'Send' ?>
+                            </button>
+                        </form>
+                        <?php endif ?>
+                    </td>
+                </tr>
+            <?php endforeach ?>
+                <tr data-dt-nomatch hidden><td colspan="8" class="text-center text-muted py-5"><i class="bi bi-search d-block fs-3 mb-2 text-info"></i>No orders match your search.</td></tr>
+            </tbody>
+        </table>
+    </div>
+
+    <div class="gt-dt-footer">
+        <div class="gt-dt-info text-muted"></div>
+        <div class="gt-dt-pager"></div>
+    </div>
+</div>
+<?php elseif ($connected): ?>
+    <div class="gt-empty">
+        <i class="bi bi-calculator"></i>
+        <h2 class="h4">No orders to send</h2>
+        <p class="text-muted mb-0">Orders appear here once a quote is passed to order.</p>
+    </div>
+<?php endif ?>
+<?= $this->endSection() ?>

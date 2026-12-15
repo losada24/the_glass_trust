@@ -1,0 +1,59 @@
+<?php
+
+namespace App\Models;
+
+use CodeIgniter\Model;
+
+/** Purchase orders sent to suppliers (SPO-0001…), with their lines and attached files. */
+class SupplierOrderModel extends Model
+{
+    public const PREFIX = 'SPO-';
+
+    /** Attachments: allowed extensions and the limits per file / per order. */
+    public const FILE_TYPES = ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'txt', 'dxf', 'dwg', 'zip'];
+    public const FILE_MAX_MB = 10;
+    public const FILES_MAX   = 10;
+
+    protected $table         = 'supplier_orders';
+    protected $primaryKey    = 'id';
+    protected $useTimestamps = true;
+    protected $allowedFields = ['po_number', 'supplier_id', 'status', 'notes', 'total', 'sent_to', 'sent_at', 'created_by'];
+
+    /** Folder with the attached files (outside public/, they are downloaded through the controller). */
+    public static function fileDir(): string
+    {
+        return WRITEPATH . 'uploads/supplier-orders/';
+    }
+
+    /** Next purchase order number (its own counter, so it never collides with the quotes' PO numbers). */
+    public function nextNumber(): string
+    {
+        $db = $this->db;
+        $db->query("UPDATE counters SET value = value + 1 WHERE name = 'supplier_order'");
+        $n = (int) ($db->query("SELECT value FROM counters WHERE name = 'supplier_order'")->getRowArray()['value'] ?? 0);
+
+        return self::PREFIX . str_pad((string) $n, 4, '0', STR_PAD_LEFT);
+    }
+
+    public function items(int $orderId): array
+    {
+        return $this->db->table('supplier_order_items')->where('order_id', $orderId)->orderBy('id')->get()->getResultArray();
+    }
+
+    public function files(int $orderId): array
+    {
+        return $this->db->table('supplier_order_files')->where('order_id', $orderId)->orderBy('id')->get()->getResultArray();
+    }
+
+    /** Orders with supplier name, line count and file count, newest first. */
+    public function listAll(): array
+    {
+        return $this->db->query(
+            'SELECT o.*, s.name AS supplier_name, s.email AS supplier_email, s.cc_email AS supplier_cc,
+                    (SELECT COUNT(*) FROM supplier_order_items i WHERE i.order_id = o.id) AS lines,
+                    (SELECT COUNT(*) FROM supplier_order_files f WHERE f.order_id = o.id) AS files
+               FROM supplier_orders o JOIN suppliers s ON s.id = o.supplier_id
+              ORDER BY o.id DESC'
+        )->getResultArray();
+    }
+}

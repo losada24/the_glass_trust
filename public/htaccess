@@ -1,0 +1,13 @@
+# Glass Trust - public/.htaccess minimo para hostings como IONOS
+# (sin "Options" ni "ServerSignature", que algunos hostings no permiten y dan error 500)
+RewriteEngine On
+RewriteBase /
+
+# Ensure Authorization header is passed along (API)
+RewriteCond %{HTTP:Authorization} .
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+# Everything that is not a real file or folder goes to index.php
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule ^ index.php [L,QSA]

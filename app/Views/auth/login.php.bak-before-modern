@@ -1,0 +1,37 @@
+<?php
+helper('branding');
+$pageTitle = 'Sign in';
+$bodyClass = 'gt-auth';
+?>
+<?= $this->extend('layouts/base') ?>
+
+<?= $this->section('body') ?>
+<div class="gt-login-wrap">
+    <div class="gt-login-card">
+        <img class="gt-login-logo" src="<?= gt_asset('logo') ?>" alt="<?= esc(gt_setting('app_name')) ?>">
+
+        <?php if (session('error')): ?>
+            <div class="alert alert-danger py-2"><?= esc(session('error')) ?></div>
+        <?php endif ?>
+
+        <form method="post" action="<?= site_url('login') ?>" novalidate>
+            <?= csrf_field() ?>
+            <div class="mb-3">
+                <label class="form-label" for="login">Username or email</label>
+                <div class="input-group">
+                    <span class="input-group-text"><i class="bi bi-person"></i></span>
+                    <input type="text" class="form-control" id="login" name="login" value="<?= esc(old('login')) ?>" required autofocus>
+                </div>
+            </div>
+            <div class="mb-4">
+                <label class="form-label" for="password">Password</label>
+                <div class="input-group">
+                    <span class="input-group-text"><i class="bi bi-lock"></i></span>
+                    <input type="password" class="form-control" id="password" name="password" required>
+                </div>
+            </div>
+            <button class="btn btn-gt w-100" type="submit">Sign in</button>
+        </form>
+    </div>
+</div>
+<?= $this->endSection() ?>

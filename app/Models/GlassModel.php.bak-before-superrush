@@ -1,0 +1,75 @@
+<?php
+
+namespace App\Models;
+
+use CodeIgniter\Model;
+
+class GlassModel extends Model
+{
+    /** Laminated glass is two lites + interlayer; Shower and Partition glass is one single sheet. */
+    public const CATEGORIES = ['Laminated', 'Shower', 'Partition'];
+
+    /** Thicknesses offered for each category. */
+    public const CATEGORY_THICKNESS = [
+        'Laminated' => ['5/16"', '7/16"', '9/16"'],
+        'Shower'    => ['3/8"'],
+        'Partition' => ['3/8"', '7/16"', '1/2"'],
+    ];
+
+    public const THICKNESS = ['5/16"', '3/8"', '7/16"', '1/2"', '9/16"'];
+    public const LAMINATE  = ['Clear PVB', 'White PVB', 'Grey PVB'];
+    public const INTERIOR  = ['Clear', 'Grey', 'Green', 'Bronze'];
+    public const EXTERIOR  = ['Clear', 'Grey', 'Green', 'Bronze', 'Low E 366'];
+    public const TYPES     = ['Ann', 'HS', 'SGP', 'Tempered'];
+
+    public static function isSingle(?string $category): bool
+    {
+        return $category !== null && $category !== '' && $category !== 'Laminated';
+    }
+
+    /** e.g. 5/16" · HS · Clear PVB · Clear / Low E 366, or 3/8" · Shower · Tempered · Clear for a single sheet */
+    public static function label(array $g): string
+    {
+        if (self::isSingle($g['category'] ?? null)) {
+            return implode(' · ', array_filter([$g['thickness'] ?? '', $g['category'], $g['glass_type'] ?? '', $g['interior_glass'] ?? ''], static fn ($p) => $p !== ''));
+        }
+
+        return implode(' · ', array_filter([$g['thickness'] ?? '', $g['glass_type'] ?? '', $g['laminate'] ?? '', ($g['interior_glass'] ?? '') . ' / ' . ($g['exterior_tint'] ?? '')], static fn ($p) => $p !== ''));
+    }
+
+    /** Overall thickness in inches of each laminated build-up (used to compute weight). */
+    public const THICKNESS_IN = ['5/16"' => 0.312, '3/8"' => 0.375, '7/16"' => 0.437, '1/2"' => 0.5, '9/16"' => 0.562];
+
+    /** Glass weighs about 13 lb per square foot for every inch of thickness (density ≈ 2.5 g/cm³). */
+    public const LB_PER_SQFT_PER_INCH = 13.0;
+
+    /** Weight in pounds of a piece: area (sq ft) × thickness (in) × 13 lb. */
+    public static function weightLb(float $areaSqft, ?string $thickness): float
+    {
+        return round($areaSqft * (self::THICKNESS_IN[$thickness] ?? 0) * self::LB_PER_SQFT_PER_INCH, 2);
+    }
+
+    /** Thickness => thickness of each glass lite in the laminated build-up. */
+    public const LITE = ['5/16"' => '1/8', '7/16"' => '3/16', '9/16"' => '1/4'];
+
+    /** e.g. "1/8 Ann Clear + 0.090 Clear PVB + 1/8 Ann Low E 366" (the glass type goes on each lite). */
+    public static function defaultDescription(?string $thickness, ?string $laminate, ?string $interior, ?string $exterior, ?string $type = null, ?string $category = null): string
+    {
+        if (self::isSingle($category)) {
+            // One sheet: "3/8 Tempered Clear"
+            return trim(implode(' ', array_filter([trim((string) $thickness, '" '), $type, $interior])));
+        }
+        $lite = trim((self::LITE[$thickness] ?? '') . ' ' . ($type ?? ''));
+
+        return trim(implode(' + ', array_filter([
+            trim("{$lite} {$interior}"),
+            trim("0.090 {$laminate}"),
+            trim("{$lite} {$exterior}"),
+        ], static fn ($p) => $p !== '' && $p !== '0.090')));
+    }
+
+    protected $table         = 'glass';
+    protected $primaryKey    = 'id';
+    protected $useTimestamps = true;
+    protected $allowedFields = ['category', 'thickness', 'laminate', 'interior_glass', 'exterior_tint', 'glass_type', 'description', 'price_sqft', 'is_active'];
+}

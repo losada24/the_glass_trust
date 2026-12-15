@@ -1,0 +1,152 @@
+<?php
+
+use App\Controllers\Dashboard;
+use CodeIgniter\Router\RouteCollection;
+
+/**
+ * @var RouteCollection $routes
+ */
+$routes->get('/', static fn () => redirect()->to('/dashboard'));
+
+// Authentication
+$routes->get('login', 'Auth::login');
+$routes->post('login', 'Auth::attempt');
+$routes->get('logout', 'Auth::logout');
+
+// Public: the customer signs from the link in their email (the token in the URL is the only credential)
+$routes->get('sign/(:segment)', 'Sign::show/$1');
+$routes->post('sign/(:segment)', 'Sign::submit/$1');
+
+// Admin panel (requires login)
+$routes->group('', ['filter' => 'auth'], static function ($routes) {
+    $routes->get('dashboard', 'Dashboard::home');
+
+    foreach (Dashboard::MENU as $slug => [$title, $icon, $path]) {
+        if (in_array($slug, ['home', 'glass', 'sheets', 'clients', 'users', 'settings', 'quotes', 'new-quote', 'orders', 'process', 'factory', 'racks', 'deliveries', 'remnants', 'move-order', 'reports'], true)) {
+            continue;
+        }
+        $routes->get($path, 'Dashboard::section/' . $slug);
+    }
+
+    $routes->group('glass', static function ($routes) {
+        $routes->get('/', 'Glass::index');
+        $routes->post('/', 'Glass::create');
+        $routes->post('(:num)', 'Glass::update/$1');
+        $routes->post('(:num)/delete', 'Glass::delete/$1');
+    });
+
+    $routes->group('sheets', static function ($routes) {
+        $routes->get('/', 'Sheets::index');
+        $routes->post('/', 'Sheets::create');
+        $routes->post('(:num)', 'Sheets::update/$1');
+        $routes->post('(:num)/delete', 'Sheets::delete/$1');
+    });
+
+    $routes->get('reports', 'Reports::index');
+
+    $routes->get('move-order', 'MoveOrder::index');
+    $routes->post('move-order/(:num)', 'MoveOrder::save/$1');
+
+    $routes->group('remnants', static function ($routes) {
+        $routes->get('/', 'Remnants::index');
+        $routes->post('/', 'Remnants::create');
+        $routes->post('(:num)', 'Remnants::update/$1');
+        $routes->post('(:num)/used', 'Remnants::toggleUsed/$1');
+        $routes->get('(:num)/label', 'Remnants::label/$1');
+        $routes->post('(:num)/delete', 'Remnants::delete/$1');
+    });
+
+    $routes->group('quotes', static function ($routes) {
+        $routes->get('/', 'Quotes::index');
+        $routes->get('new', 'Quotes::new');
+        $routes->get('check-po', 'Quotes::checkPo');
+        $routes->post('/', 'Quotes::create');
+        $routes->get('(:num)/edit', 'Quotes::edit/$1');
+        $routes->get('(:num)/print', 'Quotes::printQuote/$1');
+        $routes->get('(:num)/cutlist', 'Quotes::cutList/$1');
+        $routes->get('(:num)/acknowledgement', 'Quotes::acknowledgement/$1');
+        $routes->post('(:num)/acknowledgement', 'Quotes::sendAcknowledgement/$1');
+        $routes->get('(:num)/order-state', 'Quotes::orderState/$1');
+        $routes->get('(:num)/signature', 'Quotes::signatureImage/$1');
+        $routes->post('(:num)/sign', 'Quotes::saveSignature/$1');
+        $routes->post('(:num)/acceptance', 'Quotes::saveAcceptance/$1');
+        $routes->post('(:num)/sign-request', 'Quotes::requestSignature/$1');
+        $routes->post('(:num)/order', 'Quotes::toOrder/$1');
+        $routes->post('(:num)/email', 'Quotes::sendEmail/$1');
+        $routes->post('(:num)', 'Quotes::update/$1');
+        $routes->post('(:num)/delete', 'Quotes::delete/$1');
+    });
+
+    $routes->get('orders', 'Orders::index');
+    $routes->get('process-orders', 'ProcessOrders::index');
+    $routes->get('racks', 'Racks::index');
+    $routes->post('racks', 'Racks::create');
+    $routes->post('racks/(:num)', 'Racks::update/$1');
+    $routes->post('racks/(:num)/delete', 'Racks::delete/$1');
+    $routes->post('racks/(:num)/empty', 'Racks::empty/$1');
+    $routes->get('racks/(:num)/label', 'Racks::label/$1');
+    $routes->get('factory-point', 'FactoryPoint::index');
+    $routes->post('factory-point/glass/(:num)/cut', 'FactoryPoint::cut/$1');
+    $routes->post('factory-point/racks/(:num)/empty', 'FactoryPoint::emptyRack/$1');
+    $routes->post('factory-point/racks/(:num)/deliver', 'FactoryPoint::deliverRack/$1');
+    $routes->post('factory-point/undo-load', 'FactoryPoint::undoLoad');
+    $routes->post('factory-point/glass/(:num)/uncut', 'FactoryPoint::uncut/$1');
+    $routes->post('factory-point/glass/(:num)/rack', 'FactoryPoint::rack/$1');
+    $routes->post('factory-point/glass/(:num)/unrack', 'FactoryPoint::unrack/$1');
+    $routes->get('factory-point/glass/(:num)/label', 'FactoryPoint::label/$1');
+    $routes->get('process-orders/organize', 'ProcessOrders::organize');
+    $routes->get('process-orders/replace', 'ProcessOrders::replaceFind');
+    $routes->post('process-orders/replace', 'ProcessOrders::replace');
+    $routes->post('process-orders/(:num)/production', 'ProcessOrders::production/$1');
+    $routes->get('process-orders/boxes/(:num)/dat', 'ProcessOrders::boxDat/$1');
+    $routes->post('process-orders/boxes/(:num)/close', 'ProcessOrders::closeBox/$1');
+    $routes->post('process-orders/boxes/(:num)/delete', 'ProcessOrders::deleteBox/$1');
+    $routes->post('process-orders/boxes/(:num)/merge', 'ProcessOrders::mergeBox/$1');
+    $routes->get('process-orders/boxes/(:num)/print', 'ProcessOrders::boxPrint/$1');
+    $routes->post('process-orders/boxes/(:num)/optimizer', 'ProcessOrders::sendOptimizer/$1');
+    $routes->post('process-orders/boxes/(:num)/exported', 'ProcessOrders::exported/$1');
+    $routes->get('process-orders/boxes/(:num)/sheets', 'ProcessOrders::boxSheets/$1');
+    $routes->post('process-orders/boxes/(:num)/unproduce', 'ProcessOrders::unproduce/$1');
+    $routes->get('organize-deliveries', 'Deliveries::index');
+    $routes->get('organize-deliveries/sheet', 'Deliveries::sheet');
+    $routes->post('organize-deliveries/printed', 'Deliveries::printed');
+    $routes->post('orders/import-xopt', 'Orders::importXopt');
+    $routes->get('orders/(:num)/xopt', 'Orders::exportXopt/$1');
+    $routes->get('orders/(:num)', 'Orders::edit/$1');
+    $routes->post('orders/(:num)', 'Orders::update/$1');
+    $routes->post('orders/(:num)/to-quote', 'Orders::toQuote/$1');
+    $routes->get('orders/(:num)/delivery', 'Orders::delivery/$1');
+
+    $routes->group('clients', static function ($routes) {
+        $routes->get('/', 'Clients::index');
+        $routes->post('/', 'Clients::create');
+        $routes->post('(:num)', 'Clients::update/$1');
+        $routes->get('(:num)/prices', 'Clients::prices/$1');
+        $routes->get('(:num)/prices/print', 'Clients::printPrices/$1');
+        $routes->post('(:num)/prices', 'Clients::savePrices/$1');
+        $routes->post('(:num)/prices/email', 'Clients::emailPrices/$1');
+        $routes->post('(:num)/delete', 'Clients::delete/$1');
+    });
+
+    $routes->group('users', static function ($routes) {
+        $routes->get('/', 'Users::index');
+        $routes->post('/', 'Users::create');
+        $routes->post('(:num)', 'Users::update/$1');
+        $routes->post('(:num)/delete', 'Users::delete/$1');
+        $routes->get('(:num)/badge', 'Users::badge/$1');
+        $routes->get('badges', 'Users::badge');
+        $routes->get('(:num)/info', 'Users::info/$1');
+    });
+
+    $routes->get('notifications/(:num)', 'Notifications::open/$1');
+    $routes->post('notifications/read-all', 'Notifications::readAll');
+
+    $routes->post('account/password', 'Account::password');
+    $routes->get('search', 'Search::index');
+
+    $routes->get('settings', 'Settings::index');
+    $routes->post('settings', 'Settings::save');
+    $routes->post('settings/mail', 'Settings::saveMail');
+    $routes->post('settings/mail/test', 'Settings::testMail');
+    $routes->post('settings/reset/(:segment)', 'Settings::reset/$1');
+});

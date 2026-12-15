@@ -1,0 +1,77 @@
+<?php
+
+namespace App\Models;
+
+use CodeIgniter\Model;
+
+class ProductionBoxModel extends Model
+{
+    /** Separators for the .dat cutting file (Settings → cut_file_separator). */
+    public const SEPARATORS = ['xspaced' => [' x ', 'Optimizer format ( 25 x 36 x 1 x GL-000001 )'], 'comma' => [',', 'Comma ( , )'], 'semicolon' => [';', 'Semicolon ( ; )'], 'tab' => ["\t", 'Tab'], 'x' => ['x', 'Letter x'], 'pipe' => ['|', 'Pipe ( | )']];
+
+    protected $table         = 'production_boxes';
+    protected $primaryKey    = 'id';
+    protected $useTimestamps = false;
+    protected $allowedFields = ['box_number', 'glass_id', 'glass_label', 'status', 'created_at', 'closed_at', 'sent_at', 'produced_at', 'sheets_html'];
+
+    /** The open box for this glass; a new one (BOX-0001, BOX-0002…) when there is none. A box in production (status "production") takes no new pieces. */
+    public function openFor(int $glassId, string $label): int
+    {
+        if ($box = $this->where(['glass_id' => $glassId, 'status' => 'open'])->first()) {
+            return (int) $box['id'];
+        }
+        $last = $this->select('box_number')->orderBy('id', 'DESC')->first();
+        $n    = $last && preg_match('/^BOX-(\d+)$/', $last['box_number'], $m) ? (int) $m[1] + 1 : 1;
+
+        return (int) $this->insert(['box_number' => sprintf('BOX-%04d', $n), 'glass_id' => $glassId, 'glass_label' => $label, 'status' => 'open', 'created_at' => date('Y-m-d H:i:s')]);
+    }
+
+    /**
+     * Boxes a glass can still go into: same glass and not in production (green), open ones first. A closed box
+     * counts only while none of its pieces went to production (a box closed after production is finished).
+     */
+    public function compatibleFor(int $glassId): array
+    {
+        $boxes = $this->where('glass_id', $glassId)->whereIn('status', ['open', 'closed'])
+            ->orderBy('status', 'DESC')->orderBy('id', 'DESC')->findAll(); // "open" sorts before "closed"
+
+        return array_values(array_filter($boxes, fn ($b) => $b['status'] === 'open' || ! $this->db->table('quote_items')->where('box_id', $b['id'])
+            ->where('status IS NOT NULL')->where('status !=', 'ordered')->countAllResults()));
+    }
+
+    /** A new box for this glass (BOX-0001, BOX-0002…), even when an open one exists. */
+    public function newFor(int $glassId, string $label): int
+    {
+        $last = $this->select('box_number')->orderBy('id', 'DESC')->first();
+        $n    = $last && preg_match('/^BOX-(\d+)$/', $last['box_number'], $m) ? (int) $m[1] + 1 : 1;
+
+        return (int) $this->insert(['box_number' => sprintf('BOX-%04d', $n), 'glass_id' => $glassId, 'glass_label' => $label, 'status' => 'open', 'created_at' => date('Y-m-d H:i:s')]);
+    }
+
+    /** A box's pieces with their order and PO (and, for replacement glass, the code of the glass it replaces). */
+    public function lines(int $boxId): array
+    {
+        return $this->db->table('quote_items')
+            ->select('quote_items.*, quotes.po_number, quotes.project_name, orders.order_number, r.uid AS replaced_uid')
+            ->join('quotes', 'quotes.id = quote_items.quote_id')
+            ->join('orders', 'orders.quote_id = quotes.id', 'left')
+            ->join('quote_items r', 'r.id = quote_items.replaces_item_id', 'left')
+            ->where('quote_items.box_id', $boxId)
+            ->orderBy('quote_items.quote_id')->orderBy('quote_items.position')
+            ->get()->getResultArray();
+    }
+
+    /** The .dat cutting file: one line per piece, width SEP height SEP quantity SEP glass code. */
+    public static function datFile(array $lines): string
+    {
+        helper('branding');
+        $sep = self::SEPARATORS[gt_setting('cut_file_separator', 'xspaced')][0] ?? ' x ';
+        $n   = static fn ($v) => rtrim(rtrim(number_format((float) $v, 3, '.', ''), '0'), '.');
+        $out = [];
+        foreach ($lines as $l) {
+            $out[] = implode($sep, [$n($l['width']), $n($l['height']), (int) $l['quantity'], $l['uid']]);
+        }
+
+        return implode("\r\n", $out) . "\r\n";
+    }
+}

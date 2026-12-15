@@ -1,0 +1,709 @@
+<?php
+
+namespace App\Controllers;
+
+use App\Libraries\Xopt;
+use App\Models\ClientModel;
+use App\Models\GlassModel;
+use App\Models\OrderModel;
+use App\Models\ProductionBoxModel;
+use App\Models\QuoteItemModel;
+use App\Models\QuoteModel;
+
+/** Process Orders: find an order by its PO (typed or scanned from the cut list barcode). */
+class ProcessOrders extends BaseController
+{
+    public function index()
+    {
+        $q      = QuoteModel::normalizePo((string) $this->request->getGet('po'));
+        $orders = new OrderModel();
+        $base   = static fn () => $orders->select("orders.*, quotes.po_number, quotes.project_name, quotes.job_address, quotes.client_id, quotes.walkin_name, quotes.walkin_company, quotes.walkin_phone, quotes.walkin_email, quotes.walkin_address, quotes.walkin_tax_exempt, quotes.walkin_tax_id")
+            ->join('quotes', 'quotes.id = orders.quote_id')
+            ->orderBy('orders.id', 'DESC');
+
+        $results = [];
+        $exact   = false;
+        if ($q !== '') {
+            // A scanned barcode is the exact PO; typing part of it lists every order that contains it.
+            $results = $base()->where('quotes.po_number', $q)->findAll();
+            $exact   = (bool) $results;
+            if (! $results) {
+                $results = $base()->like('quotes.po_number', $q)->findAll(50);
+            }
+        }
+
+        $itemModel = new QuoteItemModel();
+        $clients   = new ClientModel();
+        foreach ($results as &$o) {
+            $client      = $o['client_id'] ? $clients->find($o['client_id']) : null;
+            $o['cust']   = QuoteModel::customer($o, $client);
+            $o['items']  = $itemModel->where('quote_id', $o['quote_id'])->orderBy('position')->findAll();
+        }
+        unset($o);
+
+        return view('process/index', [
+            'active'  => 'process',
+            'title'   => 'Process Orders',
+            'q'       => $q,
+            'exact'   => $exact,
+            'results' => $results,
+            'boxes'   => $this->openBoxes(),
+        ]);
+    }
+
+    /** Open and in-production boxes, plus closed ones still holding pieces not sent to production, newest first (fully delivered boxes are left out). */
+    private function openBoxes(): array
+    {
+        $model   = new ProductionBoxModel();
+        $waiting = array_column(\Config\Database::connect()->table('quote_items')->select('box_id')->distinct()
+            ->where('box_id IS NOT NULL')->groupStart()->where('status', 'ordered')->orWhere('status', null)->groupEnd()
+            ->get()->getResultArray(), 'box_id');
+        $boxes = $model->groupStart()->whereIn('status', ['open', 'production']);
+        if ($waiting) {
+            $boxes->orGroupStart()->where('status', 'closed')->whereIn('id', $waiting)->groupEnd();
+        }
+        $boxes = $boxes->groupEnd()->orderBy('id', 'DESC')->findAll();
+        $glass  = new \App\Models\GlassModel();
+        $sheets = new \App\Models\SheetModel();
+        foreach ($boxes as &$b) {
+            $b['lines']     = $model->lines((int) $b['id']);
+            $g              = $glass->find($b['glass_id']) ?? [];
+            $b['thickness'] = (string) ($g['thickness'] ?? '');
+            $b['glass_desc'] = (string) ($g['description'] ?? '');
+            // Glass Sheets of this same glass (same thickness, laminate, interior and exterior).
+            $b['sheets'] = $sheets->where(['glass_id' => $b['glass_id'], 'is_active' => 1])->orderBy('width')->orderBy('height')->findAll();
+            // Remnants of the same glass that can take pieces still to cut: recommended in the optimizer.
+            $todo = array_filter($b['lines'], static fn ($l) => ! in_array($l['status'], ['cut', 'packaged', 'ready', 'delivered'], true));
+            $b['remnants'] = (new \App\Models\RemnantModel())->suggestFor((int) $b['glass_id'], array_map(static fn ($l) => [(float) $l['width'], (float) $l['height'], (int) $l['quantity']], $todo));
+        }
+        unset($b);
+
+        // A box drops off the list once every glass in it was delivered.
+        return array_values(array_filter($boxes, static fn ($b) => array_filter($b['lines'], static fn ($l) => $l['status'] !== 'delivered')));
+    }
+
+    /**
+     * Add to production: every line still "Ordered" and not boxed goes into the open box for its glass.
+     * Lines (and the order) stay "Ordered" until the box is exported for the machine.
+     */
+    public function production(int $id)
+    {
+        $orders = new OrderModel();
+        $order  = $orders->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $quote  = (new QuoteModel())->find($order['quote_id']);
+        $back   = redirect()->to('/process-orders?po=' . rawurlencode((string) ($quote['po_number'] ?? '')));
+
+        $items = new QuoteItemModel();
+        $count = $items->where('quote_id', $order['quote_id'])->groupStart()->where('status', 'ordered')->orWhere('status', null)->groupEnd()->where('box_id', null)->countAllResults();
+        if (! $count) {
+            return $back->with('errors', ["Order {$order['order_number']} has no lines waiting to go to production."]);
+        }
+        // Each line goes into the open box for its glass, so the same glass from every order is cut together.
+        $toMove = (new QuoteItemModel())->where('quote_id', $order['quote_id'])->groupStart()->where('status', 'ordered')->orWhere('status', null)->groupEnd()->where('box_id', null)->findAll();
+        $boxes  = new ProductionBoxModel();
+        $used   = [];
+        $db     = \Config\Database::connect();
+        $db->transStart();
+        foreach ($toMove as $line) {
+            $boxId = $boxes->openFor((int) $line['glass_id'], (string) $line['glass_label']);
+            $used[$boxId] = true;
+            (new QuoteItemModel())->update($line['id'], ['box_id' => $boxId]);
+        }
+        $db->transComplete();
+        $names = array_column($boxes->whereIn('id', array_keys($used))->findAll(), 'box_number');
+
+        return $back->with('success', "Order {$order['order_number']}: {$count} line" . ($count === 1 ? '' : 's') . ' added to production in ' . implode(', ', $names) . '.');
+    }
+
+    /**
+     * Replacement glass, step 1 (JSON): the order with this PO, its glass lines and, for each glass, the boxes a
+     * replacement can go into (same glass, not in production).
+     */
+    public function replaceFind()
+    {
+        $po    = QuoteModel::normalizePo((string) $this->request->getGet('po'));
+        $order = $po === '' ? null : (new OrderModel())->select('orders.*, quotes.po_number, quotes.project_name, quotes.client_id, quotes.walkin_name, quotes.walkin_company')
+            ->join('quotes', 'quotes.id = orders.quote_id')->groupStart()->where('quotes.po_number', $po)->orWhere('orders.order_number', $po)->groupEnd()->first();
+        if (! $order) {
+            return $this->response->setJSON(['ok' => false, 'error' => "No order found with PO {$po}."]);
+        }
+        if ($order['status'] === 'cancelled') {
+            return $this->response->setJSON(['ok' => false, 'error' => "Order {$order['order_number']} is cancelled."]);
+        }
+        $client = $order['client_id'] ? (new ClientModel())->find($order['client_id']) : null;
+        $lines  = (new QuoteItemModel())->where('quote_id', $order['quote_id'])->orderBy('position')->findAll();
+        $uids   = array_column($lines, 'uid', 'id');
+        $boxes  = new ProductionBoxModel();
+        $byGlass = [];
+        foreach (array_unique(array_column($lines, 'glass_id')) as $gid) {
+            $byGlass[$gid] = array_map(static fn ($b) => [
+                'id' => (int) $b['id'], 'number' => $b['box_number'], 'status' => $b['status'],
+                'pcs' => (int) \Config\Database::connect()->table('quote_items')->selectSum('quantity', 'n')->where('box_id', $b['id'])->get()->getRow()->n,
+            ], $boxes->compatibleFor((int) $gid));
+        }
+
+        return $this->response->setJSON([
+            'ok'    => true,
+            'order' => ['id' => (int) $order['id'], 'number' => $order['order_number'], 'po' => $order['po_number'], 'status' => OrderModel::STATUSES[$order['status']] ?? $order['status'],
+                        'customer' => QuoteModel::customer($order, $client)['name'], 'project' => (string) $order['project_name']],
+            'lines' => array_map(static fn ($l) => [
+                'id' => (int) $l['id'], 'uid' => $l['uid'], 'mark' => (string) $l['mark'], 'glass' => $l['glass_label'], 'glass_id' => (int) $l['glass_id'],
+                'w' => (float) $l['width'], 'h' => (float) $l['height'], 'qty' => max(1, (int) $l['quantity']),
+                'status' => QuoteItemModel::STATUSES[$l['status'] ?: 'ordered'] ?? $l['status'],
+                'note' => $l['replaces_item_id'] ? 'Replaces ' . ($uids[$l['replaces_item_id']] ?? '?') : '',
+            ], $lines),
+            'boxes' => $byGlass,
+        ]);
+    }
+
+    /**
+     * Replacement glass, step 2: a new line of the same order with the same glass and size (no charge), for the
+     * pieces to make again. It goes into the box chosen (same glass, not in production) or a new box, and is marked
+     * as the replacement of the original glass on the box, the optimizer and the print sheets.
+     */
+    public function replace()
+    {
+        $items = new QuoteItemModel();
+        $orig  = $items->find((int) $this->request->getPost('item_id'));
+        $order = $orig ? (new OrderModel())->where('quote_id', $orig['quote_id'])->first() : null;
+        if (! $orig || ! $order) {
+            return redirect()->to('/process-orders')->with('errors', ['Pick the glass to replace.']);
+        }
+        $quote = (new QuoteModel())->find($orig['quote_id']);
+        $back  = redirect()->to('/process-orders?po=' . rawurlencode((string) $quote['po_number']));
+        if ($order['status'] === 'cancelled') {
+            return $back->with('errors', ["Order {$order['order_number']} is cancelled."]);
+        }
+        $max = max(1, (int) $orig['quantity']);
+        $qty = (int) $this->request->getPost('qty');
+        if ($qty < 1 || $qty > $max) {
+            return $back->with('errors', ["Pieces to repeat must be between 1 and {$max}."]);
+        }
+        $reason = mb_substr(trim((string) $this->request->getPost('reason')), 0, 255);
+
+        $boxes  = new ProductionBoxModel();
+        $choice = (string) $this->request->getPost('box');
+        $fits   = array_column($boxes->compatibleFor((int) $orig['glass_id']), null, 'id');
+        if ($choice !== 'new' && ! isset($fits[(int) $choice])) {
+            if ($choice !== '') {
+                return $back->with('errors', ['That box cannot take this glass any more (it is in production or holds another glass). Pick another one.']);
+            }
+            $choice = $fits ? (string) array_key_first($fits) : 'new';
+        }
+
+        $db = \Config\Database::connect();
+        $db->transStart();
+        $boxId = $choice === 'new' ? $boxes->newFor((int) $orig['glass_id'], (string) $orig['glass_label']) : (int) $choice;
+        $box   = $boxes->find($boxId);
+        if ($box['sent_at'] || $box['sheets_html']) {
+            // The box changed: its cutting plan has to be made again.
+            (new \App\Models\BoxSheetModel())->where('box_id', $boxId)->where('cut_at', null)->delete();
+            $boxes->update($boxId, ['sent_at' => null, 'sheets_html' => null]);
+        }
+        $pos = (int) $db->table('quote_items')->selectMax('position', 'p')->where('quote_id', $orig['quote_id'])->get()->getRow()->p;
+        $uid = $items->nextUid();
+        $items->insert([
+            'quote_id' => $orig['quote_id'], 'uid' => $uid, 'position' => $pos + 1, 'mark' => $orig['mark'],
+            'glass_id' => $orig['glass_id'], 'glass_label' => $orig['glass_label'], 'description' => $orig['description'],
+            'width' => $orig['width'], 'height' => $orig['height'], 'quantity' => $qty,
+            'price_sqft' => 0, 'area_sqft' => $orig['area_sqft'], 'line_total' => 0,
+            'weight_lb' => round((float) $orig['weight_lb'] / $max * $qty, 2),
+            'status' => 'ordered', 'box_id' => $boxId, 'cut_qty' => 0,
+            'replaces_item_id' => $orig['id'], 'replace_reason' => $reason !== '' ? $reason : null, 'replaced_at' => date('Y-m-d H:i:s'),
+        ]);
+        // A finished order has glass to make again.
+        if (in_array($order['status'], ['ready', 'delivered'], true)) {
+            (new OrderModel())->update($order['id'], ['status' => 'in_production']);
+        }
+        $db->transComplete();
+        if (! $db->transStatus()) {
+            return $back->with('errors', ['The replacement could not be saved. Please try again.']);
+        }
+
+        return $back->with('success', "{$uid} added to {$box['box_number']}: {$qty} piece" . ($qty === 1 ? '' : 's') . " replacing {$orig['uid']} of {$order['order_number']}."
+            . ($choice === 'new' ? ' A new box was created for it.' : ($box['sent_at'] ? ' Send the box to the optimizer again.' : '')));
+    }
+
+    /** Downloads a box as the .dat cutting file. */
+    public function boxDat(int $id)
+    {
+        $boxes = new ProductionBoxModel();
+        $box   = $boxes->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+
+        return $this->response->setHeader('Content-Type', 'text/plain; charset=utf-8')
+            ->setHeader('Content-Disposition', 'attachment; filename="' . $box['box_number'] . '.dat"')
+            ->setBody(ProductionBoxModel::datFile($boxes->lines($id)));
+    }
+
+    /** Downloads a box as an XOPT 7.0 INP-2 file: job name = box code, description = the box's POs, sizes in millimetres. */
+    public function boxXopt(int $id)
+    {
+        $boxes = new ProductionBoxModel();
+        $box   = $boxes->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $lines = $boxes->lines($id);
+        if (! $lines) {
+            return redirect()->to('/process-orders')->with('errors', ["{$box['box_number']} has no glass to export."]);
+        }
+        $glass = (new GlassModel())->find($box['glass_id']);
+        $desc  = (string) ($glass['description'] ?? $lines[0]['description'] ?? $lines[0]['glass_label']);
+        $pos   = implode(', ', array_unique(array_filter(array_column($lines, 'po_number'))));
+
+        $body = Xopt::build($desc, Xopt::spec($desc), $box['box_number'], $pos, array_map(static fn ($l) => [
+            'qty'       => (int) $l['quantity'],
+            'width_mm'  => (float) $l['width'] * 25.4,
+            'height_mm' => (float) $l['height'] * 25.4,
+        ], $lines));
+        // Named like the files XOPT writes (no extension), same as the order export.
+        $name = preg_replace('/[^A-Za-z0-9._-]+/', '_', $box['box_number']);
+
+        return $this->response->setHeader('Content-Type', 'application/octet-stream')
+            ->setHeader('Content-Disposition', 'attachment; filename="' . $name . '"')
+            ->setBody($body);
+    }
+
+    /**
+     * Merges a box into another one of the same glass (neither in production): its glasses move to the
+     * other box and it is removed. The merged box has to be sent to the optimizer again.
+     */
+    public function mergeBox(int $id)
+    {
+        $boxes  = new ProductionBoxModel();
+        $box    = $boxes->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $target = $boxes->find((int) $this->request->getPost('into'));
+        $busy   = static fn (int $boxId) => (new QuoteItemModel())->where('box_id', $boxId)->where('status', 'in_production')->countAllResults() > 0;
+        if (! $target || (int) $target['id'] === $id || (int) $target['glass_id'] !== (int) $box['glass_id']) {
+            return redirect()->to('/process-orders')->with('errors', ['Only boxes of the same glass can be merged.']);
+        }
+        if ($box['status'] === 'production' || $target['status'] === 'production' || $busy($id) || $busy((int) $target['id'])) {
+            return redirect()->to('/process-orders')->with('errors', ['A box in production cannot be merged. Take it back from production first.']);
+        }
+        $db = \Config\Database::connect();
+        $db->transStart();
+        $n = $db->table('quote_items')->where('box_id', $id)->countAllResults();
+        $db->table('quote_items')->where('box_id', $id)->set('box_id', (int) $target['id'])->update();
+        // The old cutting plans no longer match the pieces.
+        (new \App\Models\BoxSheetModel())->whereIn('box_id', [$id, (int) $target['id']])->where('cut_at', null)->delete();
+        (new \App\Models\BoxSheetModel())->where('box_id', $id)->delete();
+        $boxes->update($target['id'], ['status' => ($box['status'] === 'open' || $target['status'] === 'open') ? 'open' : 'closed', 'sent_at' => null, 'sheets_html' => null]);
+        $boxes->delete($id);
+        $db->transComplete();
+
+        return redirect()->to('/process-orders')->with('success', "{$box['box_number']} was merged into {$target['box_number']}: {$n} line" . ($n === 1 ? '' : 's') . ' moved. Send it to the optimizer again.');
+    }
+
+    /**
+     * Yield filter in the optimizer: the pieces on the sheets at or below the chosen % (codes[GL-…] = pieces)
+     * move into a new box of the same glass, to optimize later. A line with only some of its pieces moved is
+     * split: the moved pieces become a new line of the same order (new glass code), price and weight shared out.
+     * The box keeps the rest and has to be optimized again.
+     */
+    public function splitBox(int $id)
+    {
+        $boxes = new ProductionBoxModel();
+        $box   = $boxes->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $fail  = fn (string $m) => $this->response->setJSON(['ok' => false, 'error' => $m, 'csrf' => ['name' => csrf_token(), 'hash' => csrf_hash()]]);
+        if ($box['status'] === 'production') {
+            return $fail("{$box['box_number']} is in production. Take it back from production first.");
+        }
+        $want = [];
+        foreach ((array) $this->request->getPost('codes') as $code => $n) {
+            if (is_string($code) && $code !== '' && (int) $n > 0) {
+                $want[$code] = (int) $n;
+            }
+        }
+        if (! $want) {
+            return $fail('No pieces to move.');
+        }
+        $todo  = (new QuoteItemModel())->where('box_id', $id)->groupStart()->where('status', 'ordered')->orWhere('status', null)->groupEnd()->findAll();
+        $lines = array_column($todo, null, 'uid');
+        foreach ($want as $code => $n) {
+            if (! isset($lines[$code]) || $n > (int) $lines[$code]['quantity']) {
+                return $fail("{$box['box_number']} changed since it was optimized ({$code}). Send it to the optimizer again.");
+            }
+        }
+        $moved = array_sum($want);
+        if ($moved >= array_sum(array_map(static fn ($l) => (int) $l['quantity'], $todo))) {
+            return $fail('Every piece would move: nothing would stay in ' . $box['box_number'] . '.');
+        }
+
+        $items = new QuoteItemModel();
+        $db    = \Config\Database::connect();
+        $db->transStart();
+        $newId = $boxes->newFor((int) $box['glass_id'], (string) $box['glass_label']);
+        foreach ($want as $code => $n) {
+            $line = $lines[$code];
+            $qty  = (int) $line['quantity'];
+            if ($n === $qty) {
+                $items->update($line['id'], ['box_id' => $newId]);
+                continue;
+            }
+            // Part of the line moves: it is split in two, totals shared out so they still add up.
+            $total  = round((float) $line['line_total'] * $n / $qty, 2);
+            $weight = round((float) $line['weight_lb'] * $n / $qty, 2);
+            $items->update($line['id'], ['quantity' => $qty - $n, 'line_total' => round((float) $line['line_total'] - $total, 2), 'weight_lb' => round((float) $line['weight_lb'] - $weight, 2)]);
+            $items->insert([
+                'quote_id' => $line['quote_id'], 'uid' => $items->nextUid(), 'position' => $line['position'], 'mark' => $line['mark'],
+                'glass_id' => $line['glass_id'], 'glass_label' => $line['glass_label'], 'description' => $line['description'],
+                'width' => $line['width'], 'height' => $line['height'], 'quantity' => $n,
+                'price_sqft' => $line['price_sqft'], 'area_sqft' => $line['area_sqft'], 'line_total' => $total, 'weight_lb' => $weight,
+                'status' => $line['status'] ?? 'ordered', 'box_id' => $newId, 'cut_qty' => 0,
+                'replaces_item_id' => $line['replaces_item_id'], 'replace_reason' => $line['replace_reason'], 'replaced_at' => $line['replaced_at'],
+            ]);
+        }
+        // The box changed: its cutting plan has to be made again.
+        (new \App\Models\BoxSheetModel())->where('box_id', $id)->where('cut_at', null)->delete();
+        $boxes->update($id, ['sent_at' => null, 'sheets_html' => null]);
+        $db->transComplete();
+        if (! $db->transStatus()) {
+            return $fail('The pieces could not be moved. Please try again.');
+        }
+        $new = $boxes->find($newId);
+        session()->setFlashdata('success', "{$moved} piece" . ($moved === 1 ? '' : 's') . " of {$box['box_number']} moved to {$new['box_number']} (sheets at or below " . (int) $this->request->getPost('min') . '% yield). '
+            . "{$box['box_number']} was sent to the optimizer again; optimize {$new['box_number']} later.");
+
+        return $this->response->setJSON(['ok' => true, 'box' => $new['box_number'], 'csrf' => ['name' => csrf_token(), 'hash' => csrf_hash()]]);
+    }
+
+    /** Deletes a box not in production: its glasses stay Ordered and free to go into a box again. */
+    public function deleteBox(int $id)
+    {
+        $boxes = new ProductionBoxModel();
+        $box   = $boxes->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $busy  = (new QuoteItemModel())->where('box_id', $id)->where('status IS NOT NULL')->where('status !=', 'ordered')->countAllResults();
+        if ($box['status'] === 'production' || $busy) {
+            return redirect()->to('/process-orders')->with('errors', ["{$box['box_number']} is in production and cannot be deleted. Take it back from production first."]);
+        }
+        $db = \Config\Database::connect();
+        $db->transStart();
+        $n = $db->table('quote_items')->where('box_id', $id)->countAllResults();
+        $db->table('quote_items')->where('box_id', $id)->set('box_id', null)->update();
+        (new \App\Models\BoxSheetModel())->where('box_id', $id)->delete();
+        $boxes->delete($id);
+        $db->transComplete();
+
+        return redirect()->to('/process-orders')->with('success', "{$box['box_number']} deleted: {$n} line" . ($n === 1 ? '' : 's') . ' are free to go into a box again.');
+    }
+
+    /** A box in production (green) needs the admin code from Settings to close it or take it back. */
+    private function boxCodeError(array $box, string $action): ?\CodeIgniter\HTTP\RedirectResponse
+    {
+        if ($box['status'] !== 'production' || ! ($error = $this->adminCodeError())) {
+            return null;
+        }
+
+        return redirect()->to('/process-orders')->with('box_code_error', $error)->with('box_code_action', site_url("process-orders/boxes/{$box['id']}/{$action}"));
+    }
+
+    /** Closes a box: the next lines of that glass start a new box. */
+    public function closeBox(int $id)
+    {
+        $boxes = new ProductionBoxModel();
+        $box   = $boxes->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        if ($denied = $this->boxCodeError($box, 'close')) {
+            return $denied;
+        }
+        $boxes->update($id, ['status' => 'closed', 'closed_at' => date('Y-m-d H:i:s')]);
+
+        return redirect()->back()->with('success', "{$box['box_number']} closed. New lines of this glass will go into a new box.");
+    }
+
+    /** Printable sheet of a box: every piece with its PO and glass code. */
+    public function boxPrint(int $id)
+    {
+        $boxes = new ProductionBoxModel();
+        $box   = $boxes->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $lines = $boxes->lines($id);
+        usort($lines, static fn ($a, $b) => [$a['po_number'], $a['position']] <=> [$b['po_number'], $b['position']]);
+
+        return view('process/box_print', ['box' => $box, 'lines' => $lines]);
+    }
+
+    /**
+     * Send to optimizer. The page loads the box into the optimizer next to the boxes (AJAX call);
+     * the .dat is also written to the optimizer folder when one is set in Settings.
+     */
+    public function sendOptimizer(int $id)
+    {
+        $boxes = new ProductionBoxModel();
+        $box   = $boxes->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $ajax  = $this->request->isAJAX();
+        $fail  = fn (string $m) => $ajax
+            ? $this->response->setStatusCode(422)->setJSON(['ok' => false, 'error' => $m, 'csrf' => ['name' => csrf_token(), 'hash' => csrf_hash()]])
+            : redirect()->back()->with('errors', [$m]);
+
+        if ($box['status'] === 'production') {
+            return $fail("{$box['box_number']} is in production. Take it back from production to optimize it again.");
+        }
+        $lines = $boxes->lines($id);
+        if (! $lines) {
+            return $fail("{$box['box_number']} has no pieces.");
+        }
+        $dir  = rtrim(trim((string) gt_setting('optimizer_folder')), '\\/');
+        $file = null;
+        if ($dir === '' && ! $ajax) {
+            return $fail('Set the optimizer folder in Settings → Cutting file first.');
+        }
+        if ($dir !== '') {
+            if (! is_dir($dir) || ! is_writable($dir)) {
+                return $fail("The optimizer folder “{$dir}” does not exist or cannot be written. Check it in Settings.");
+            }
+            $file = $dir . DIRECTORY_SEPARATOR . $box['box_number'] . '.dat';
+            if (@file_put_contents($file, ProductionBoxModel::datFile($lines)) === false) {
+                return $fail("{$box['box_number']} could not be written to {$dir}.");
+            }
+        }
+        $now = date('Y-m-d H:i:s');
+        $boxes->update($id, ['sent_at' => $now]);
+        $msg = "{$box['box_number']} sent to the optimizer" . ($file ? " and saved as {$file}." : '.');
+
+        return $ajax
+            ? $this->response->setJSON(['ok' => true, 'message' => $msg, 'sent' => date('M j, g:i a', strtotime($now)), 'csrf' => ['name' => csrf_token(), 'hash' => csrf_hash()]])
+            : redirect()->back()->with('success', $msg);
+    }
+
+    /**
+     * Download file in the optimizer's export preview: the exported glasses of the box move to
+     * "In production", and so do their orders. The box turns green (status "production"), keeps the
+     * printed sheets for a reprint and takes no new pieces. Body: codes[] = glass codes, sheets = print HTML.
+     */
+    public function exported(int $id)
+    {
+        $boxes = new ProductionBoxModel();
+        $box   = $boxes->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $codes = array_values(array_filter(array_map('strval', (array) $this->request->getPost('codes'))));
+        $items = $codes ? (new QuoteItemModel())->where('box_id', $id)->whereIn('uid', $codes)
+            ->groupStart()->where('status', 'ordered')->orWhere('status', null)->groupEnd()->findAll() : [];
+        $db = \Config\Database::connect();
+        $db->transStart();
+        foreach ($items as $line) {
+            (new QuoteItemModel())->update($line['id'], ['status' => 'in_production']);
+        }
+        $quoteIds = array_values(array_unique(array_column($items, 'quote_id')));
+        if ($quoteIds) {
+            (new OrderModel())->whereIn('quote_id', $quoteIds)->where('status', 'new')->set('status', 'in_production')->update();
+        }
+        $sheets = (string) $this->request->getPost('sheets');
+        // The sheets of the plan and the Glass Sheet picked (only one of this box's glass counts).
+        $pick    = (string) $this->request->getPost('sheet_id');
+        $sheetId = ctype_digit($pick) ? (int) $pick : 0;
+        // A remnant picked as the sheet ("r12") is used up: one piece less, or marked as used.
+        $usedRem = null;
+        $plans   = json_decode((string) $this->request->getPost('plans'), true);
+        $recut   = null;   // the remnant cut keeps its code with the size of its leftover
+        if (preg_match('/^r(\d+)$/', $pick, $m)) {
+            $remModel = new \App\Models\RemnantModel();
+            $usedRem  = $remModel->where(['id' => (int) $m[1], 'glass_id' => $box['glass_id'], 'status' => 'available'])->first();
+            if ($usedRem && (int) $usedRem['quantity'] > 1) {
+                $remModel->update($usedRem['id'], ['quantity' => (int) $usedRem['quantity'] - 1]);
+            } elseif ($usedRem) {
+                $skip  = $remModel->recut($usedRem, $box, is_array($plans) ? (array) ($plans[0] ?? []) : []);
+                $recut = $remModel->find($usedRem['id']);
+                $recut['skip'] = $skip;
+            }
+        }
+        $sheet   = $sheetId ? (new \App\Models\SheetModel())->where(['id' => $sheetId, 'glass_id' => $box['glass_id']])->first() : null;
+        $remnants = 0;
+        if (is_array($plans)) {
+            (new \App\Models\BoxSheetModel())->savePlan($id, $sheet ? (int) $sheet['id'] : null, $plans);
+            // What is left of each sheet goes to Remnants.
+            $remnants = (new \App\Models\RemnantModel())->fromPlans($box, $plans, $usedRem ? (int) $usedRem['quantity'] : null, $recut && $recut['skip'] !== null ? [0 => $recut['skip']] : []);
+        }
+        $boxes->update($id, ['status' => 'production', 'produced_at' => date('Y-m-d H:i:s'), 'sheets_html' => $sheets !== '' ? $sheets : $box['sheets_html']]);
+        $db->transComplete();
+        $n = count($items);
+        session()->setFlashdata('success', "{$box['box_number']} is in production" . ($n ? ": {$n} line" . ($n === 1 ? '' : 's') . ' moved to In production.' : '.')
+            . ($usedRem ? ($recut && $recut['status'] === 'available' ? " Remnant {$usedRem['code']} was cut: it stays in Remnants as " . rtrim(rtrim(number_format((float) $recut['width'], 3, '.', ''), '0'), '.') . '" × ' . rtrim(rtrim(number_format((float) $recut['height'], 3, '.', ''), '0'), '.') . '".' : " Remnant {$usedRem['code']} was used.") . (is_array($plans) && count($plans) > (int) $usedRem['quantity'] ? ' The plan has ' . count($plans) . " sheets but there is only {$usedRem['quantity']} of this remnant: cut the rest of the pieces from a Glass Sheet." : '') : '')
+            . ($remnants ? " {$remnants} remnant" . ($remnants === 1 ? '' : 's') . ' saved in Remnants.' : ''));
+
+        return $this->response->setJSON(['ok' => true, 'moved' => $n, 'csrf' => ['name' => csrf_token(), 'hash' => csrf_hash()]]);
+    }
+
+    /**
+     * Organize production: the glass of orders waiting to go to production (in no box yet), grouped
+     * by glass and laid out on the Glass Sheet size that wastes the least, to print and plan the cut.
+     */
+    public function organize()
+    {
+        $db    = \Config\Database::connect();
+        $lines = $db->table('quote_items i')
+            ->select('i.*, q.po_number, q.project_name, o.order_number, o.created_at AS ordered_at, g.thickness, g.laminate, g.interior_glass, g.exterior_tint, g.description AS glass_desc')
+            ->join('quotes q', 'q.id = i.quote_id')
+            ->join('orders o', 'o.quote_id = q.id')
+            ->join('glass g', 'g.id = i.glass_id', 'left')
+            ->where('i.box_id', null)
+            ->groupStart()->where('i.status', 'ordered')->orWhere('i.status', null)->groupEnd()
+            ->orderBy('o.id')->orderBy('i.position')
+            ->get()->getResultArray();
+
+        $sheets = new \App\Models\SheetModel();
+        $groups = [];
+        foreach ($lines as $l) {
+            $gid = (int) $l['glass_id'];
+            $groups[$gid] ??= ['glass_id' => $gid, 'label' => (string) $l['glass_label'], 'desc' => (string) ($l['glass_desc'] ?? ''), 'lines' => [], 'pieces' => []];
+            $groups[$gid]['lines'][] = $l;
+            for ($u = 1; $u <= max(1, (int) $l['quantity']); $u++) {
+                $groups[$gid]['pieces'][] = ['uid' => (string) $l['uid'], 'unit' => $u, 'qty' => (int) $l['quantity'], 'w' => (float) $l['width'], 'h' => (float) $l['height'], 'po' => (string) $l['po_number'], 'mark' => (string) ($l['mark'] ?? ''), 'date' => (string) $l['ordered_at'], 'order' => (string) $l['order_number']];
+            }
+        }
+        foreach ($groups as &$g) {
+            $g['sizes'] = $sheets->where(['glass_id' => $g['glass_id'], 'is_active' => 1])->orderBy('width')->orderBy('height')->findAll();
+            $g['plan']  = \App\Libraries\SheetPlanner::plan($g['pieces'], $g['sizes'], (float) gt_setting('optimizer_min_strip', '0'));
+            $g['pos']   = array_values(array_unique(array_column($g['lines'], 'po_number')));
+            $g['oldest'] = min(array_column($g['lines'], 'ordered_at'));
+            // Orders of this glass, oldest first, with their date.
+            $g['orders'] = [];
+            foreach ($g['lines'] as $l) {
+                $g['orders'][$l['po_number']] ??= ['po' => $l['po_number'], 'order' => $l['order_number'], 'date' => $l['ordered_at'], 'pieces' => 0];
+                $g['orders'][$l['po_number']]['pieces'] += max(1, (int) $l['quantity']);
+            }
+            uasort($g['orders'], static fn ($a, $b) => $a['date'] <=> $b['date']);
+        }
+        unset($g);
+        // The glass with the oldest order waiting goes first.
+        usort($groups, static fn ($a, $b) => [$a['oldest'], -count($a['pieces'])] <=> [$b['oldest'], -count($b['pieces'])]);
+
+        return view('process/organize', ['groups' => $groups]);
+    }
+
+    /** Prints again the sheets saved when the box's file was downloaded. */
+    public function boxSheets(int $id)
+    {
+        $box  = (new ProductionBoxModel())->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $html = (string) ($box['sheets_html'] ?? '');
+        if ($html === '') {
+            return redirect()->to('/process-orders')->with('errors', ["{$box['box_number']} has no saved sheets. Export it from the optimizer first."]);
+        }
+        // Only markup and styles from the optimizer are kept; the print call is ours.
+        $html = $this->withRemnants($html, $id);
+        $html = $this->withReplacements($html, $id);
+        // Codes are drawn again as Settings → Printed codes says now (barcode or QR), whatever was saved.
+        $html = preg_replace_callback('#<span class="xp-code"><svg\b.*?</svg><small>(.*?)</small>#is',
+            static fn ($m) => '<span class="xp-code">' . \App\Libraries\Barcode::svg(html_entity_decode($m[1], ENT_QUOTES | ENT_HTML5), 1.3, 40) . '<small>' . $m[1] . '</small>', $html);
+        $html = preg_replace(['#<script\b.*?</script>#is', '#\son\w+\s*=\s*("[^"]*"|\'[^\']*\'|[^\s>]+)#i', '#javascript:#i'], '', $html);
+        $html = str_ireplace('</body>', '<script>window.onload=function(){window.focus();window.print();};</script></body>', $html);
+
+        return $this->response->setHeader('Content-Type', 'text/html; charset=utf-8')->setBody($html);
+    }
+
+    /** A note at the top of the print sheets naming each replacement glass of the box and the glass and order it replaces. */
+    private function withReplacements(string $html, int $boxId): string
+    {
+        $repl = array_filter((new ProductionBoxModel())->lines($boxId), static fn ($l) => $l['replaces_item_id']);
+        if (! $repl) {
+            return $html;
+        }
+        $rows = implode('', array_map(static fn ($l) => '<li><b>' . esc($l['uid']) . '</b> · ' . esc($l['po_number']) . ' · ' . esc(QuoteItemModel::replacementNote($l))
+            . ' · ' . (int) $l['quantity'] . ' pc' . ((int) $l['quantity'] === 1 ? '' : 's') . ($l['replace_reason'] ? ' · ' . esc($l['replace_reason']) : '') . '</li>', $repl));
+        $note = '<style>.gt-repl-note{margin:0 0 12px;padding:10px 14px;border:2px solid #e5484d;border-radius:10px;background:#fff5f5;color:#7a1414;font:13px/1.45 system-ui,sans-serif;break-inside:avoid}'
+            . '.gt-repl-note h3{margin:0 0 4px;font-size:12px;letter-spacing:.08em;text-transform:uppercase}.gt-repl-note ul{margin:0;padding-left:18px}</style>'
+            . '<div class="gt-repl-note"><h3>&#8635; Replacement glass in this box</h3><ul>' . $rows . '</ul></div>';
+        $out = preg_replace('#(<body\b[^>]*>)#i', '$1' . str_replace(['\\', '$'], ['\\\\', '\\$'], $note), $html, 1, $n);
+
+        return $n ? $out : $note . $html;
+    }
+
+    /**
+     * Leftovers of each printed sheet (the grey areas of its drawing): R1, R2… on the drawing and a table with
+     * the size and what became of each one: the remnant saved for it (available, or used and no longer available),
+     * big enough to keep, or scrap under the Settings minimum. Sheets saved before this listed nothing.
+     */
+    private function withRemnants(string $html, int $boxId): string
+    {
+        $minW  = (float) gt_setting('glass_min_width') ?: 6.0;
+        $minH  = (float) gt_setting('glass_min_height') ?: 6.0;
+        $num   = static fn ($v) => rtrim(rtrim(number_format((float) $v, 2, '.', ''), '0'), '.');
+        $saved = (new \App\Models\RemnantModel())->where('box_id', $boxId)->orderBy('id')->findAll();
+        // A remnant cut in this box shows on its sheet with the size of what was left of it.
+        foreach ((new \App\Models\RemnantModel())->where('recut_box_id', $boxId)->where('status', 'available')->findAll() as $r) {
+            $saved[] = ['plan_no' => $r['recut_plan_no']] + $r;
+        }
+        $plan  = 0;
+        $html  = preg_replace_callback('#<section class="xp-sheet">.*?</section>#s', static function ($sec) use ($minW, $minH, $num, &$saved, &$plan) {
+            $s = $sec[0];
+            $plan++;
+            if (! preg_match('#(<div class="xp-plan"><svg\b[^>]*viewBox="0 0 ([\d.]+) ([\d.]+)"[^>]*>)(.*?)</svg>#s', $s, $svg)) {
+                return $s;
+            }
+            preg_match_all('#<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" fill="\#(?:e0e3dd|d2e6d2)"#', $svg[4], $rects, PREG_SET_ORDER);
+            if (! $rects) {
+                return $s;
+            }
+            $hasTable = str_contains($s, 'xp-rems');   // printed after leftovers were listed: drawing already labeled
+            $fs       = min((float) $svg[2], (float) $svg[3]) * .045 * .8;
+            $labels   = $rows = '';
+            foreach ($rects as $i => [, $x, $y, $w, $h]) {
+                $n  = 'R' . ($i + 1);
+                $f  = min($fs, $w * .3, $h * .45);
+                $labels .= '<text x="' . ($x + $w / 2) . '" y="' . ($y + $h / 2) . '" font-size="' . $f . '" font-family="system-ui,sans-serif" font-weight="700" fill="#2f6b3a" text-anchor="middle" dominant-baseline="central">' . $n . '</text>';
+                $wi   = round($w / 254, 3);   // tenths of a mm -> inches
+                $hi   = round($h / 254, 3);
+                $keep = ($wi >= $minW && $hi >= $minH) || ($hi >= $minW && $wi >= $minH);
+                // The remnant saved from this leftover (same sheet, same size).
+                $rem = null;
+                foreach ($saved as $k => $r) {
+                    $same = (abs($r['width'] - $wi) < .01 && abs($r['height'] - $hi) < .01) || (abs($r['width'] - $hi) < .01 && abs($r['height'] - $wi) < .01);
+                    if ((int) $r['plan_no'] === $plan && $same) {
+                        $rem = $r;
+                        unset($saved[$k]);
+                        break;
+                    }
+                }
+                $what = match (true) {
+                    $rem && $rem['status'] === 'used' => '<span class="xp-used">' . esc($rem['code']) . ' · Used, not available</span>',
+                    $rem !== null                     => '<span class="xp-keep">' . esc($rem['code']) . ' · Available in Remnants</span>',
+                    $keep                             => '<span class="xp-keep">Usable remnant</span>',
+                    default                           => '<span class="subtle">Scrap · under ' . $num($minW) . '" × ' . $num($minH) . '"</span>',
+                };
+                $rows .= '<tr><td><b>' . $n . '</b></td><td>' . $num($wi) . '" × ' . $num($hi) . '"</td><td>' . $what . '</td></tr>';
+            }
+            $table = '<table class="xp-table xp-rems"><thead><tr><th>Remnant</th><th>Size</th><th></th></tr></thead><tbody>' . $rows . '</tbody></table>';
+            if ($hasTable) {
+                return preg_replace('#<table class="xp-table xp-rems">.*?</table>#s', $table, $s, 1);
+            }
+            $s = str_replace($svg[0], $svg[1] . $svg[4] . $labels . '</svg>', $s);
+
+            return preg_replace('#(<table class="xp-table">.*?</table>)#s', '<div>$1' . $table . '</div>', $s, 1);
+        }, $html);
+
+        return str_ireplace('</head>', '<style>.xp-rems{margin-top:12px}.xp-rems th:first-child{width:70px}.xp-keep{color:#2f6b3a;font-weight:700}.xp-used{color:#b4232f;font-weight:700}</style></head>', $html);
+    }
+
+    /** Back from production: the box's glasses return to "Ordered", the box to its normal color. */
+    public function unproduce(int $id)
+    {
+        $boxes = new ProductionBoxModel();
+        $box   = $boxes->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        if ($denied = $this->boxCodeError($box, 'unproduce')) {
+            return $denied;
+        }
+        $items = (new QuoteItemModel())->where('box_id', $id)->where('status', 'in_production')->findAll();
+        $db    = \Config\Database::connect();
+        $db->transStart();
+        foreach ($items as $line) {
+            (new QuoteItemModel())->update($line['id'], ['status' => 'ordered']);
+        }
+        // An order goes back to "New" when none of its lines is still in production.
+        foreach (array_unique(array_column($items, 'quote_id')) as $quoteId) {
+            if (! (new QuoteItemModel())->where('quote_id', $quoteId)->where('status', 'in_production')->countAllResults()) {
+                (new OrderModel())->where('quote_id', $quoteId)->where('status', 'in_production')->set('status', 'new')->update();
+            }
+        }
+        // Sheets not cut yet leave the plan; a sheet already cut stays (it really left the stock).
+        (new \App\Models\BoxSheetModel())->where('box_id', $id)->where('cut_at', null)->delete();
+        // A remnant cut in this box gets back the size it had.
+        (new \App\Models\RemnantModel())->undoRecut($id);
+        // The remnants this optimization created are deleted, available or marked as used
+        // (one cut since in another box is real glass with its new size: it stays).
+        $remModel = new \App\Models\RemnantModel();
+        $removed  = $remModel->where('box_id', $id)->where('recut_box_id', null)->countAllResults();
+        if ($removed) {
+            $remModel->where('box_id', $id)->where('recut_box_id', null)->delete();
+        }
+        $boxes->update($id, ['status' => 'open', 'produced_at' => null, 'sheets_html' => null]);
+        $db->transComplete();
+        $n = count($items);
+
+        return redirect()->to('/process-orders')->with('success', "{$box['box_number']} is back from production: {$n} line" . ($n === 1 ? '' : 's') . ' returned to Ordered.'
+            . ($removed ? " {$removed} remnant" . ($removed === 1 ? '' : 's') . ' it created ' . ($removed === 1 ? 'was' : 'were') . ' deleted from Remnants.' : ''));
+    }
+}

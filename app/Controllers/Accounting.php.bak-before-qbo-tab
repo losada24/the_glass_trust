@@ -1,0 +1,136 @@
+<?php
+
+namespace App\Controllers;
+
+use App\Libraries\QuickBooks;
+use App\Models\OrderModel;
+use CodeIgniter\Exceptions\PageNotFoundException;
+
+/** Contabilidad: the QuickBooks Online connection and sending orders to it as invoices (one way). */
+class Accounting extends BaseController
+{
+    private QuickBooks $qbo;
+
+    public function __construct()
+    {
+        $this->qbo = new QuickBooks();
+    }
+
+    public function index()
+    {
+        $db = \Config\Database::connect();
+        if (! $db->tableExists('qbo_links')) {
+            service('migrations')->latest();   // first visit after installing: create the table
+        }
+
+        $orders = session('user_role') === 'dealer' ? [] : (new OrderModel())->listing();
+        $links  = [];
+        if ($this->qbo->realm() !== '') {
+            foreach ($db->table('qbo_links')->where(['entity' => 'order', 'realm_id' => $this->qbo->realm()])->get()->getResultArray() as $l) {
+                $links[(int) $l['local_id']] = $l;
+            }
+        }
+
+        return view('accounting/index', [
+            'active'   => 'accounting',
+            'title'    => 'Contabilidad',
+            'qbo'      => $this->qbo,
+            'isAdmin'  => session('user_role') === 'admin',
+            'orders'   => $orders,
+            'links'    => $links,
+            'redirect' => QuickBooks::redirectUri(),
+        ]);
+    }
+
+    public function saveKeys()
+    {
+        if (session('user_role') !== 'admin') {
+            return redirect()->to('/accounting')->with('errors', ['Only admins can change the QuickBooks keys.']);
+        }
+        $p        = $this->request->getPost();
+        $clientId = trim((string) ($p['qbo_client_id'] ?? ''));
+        $secret   = trim((string) ($p['qbo_client_secret'] ?? ''));
+        $item     = trim((string) ($p['qbo_item_name'] ?? ''));
+        $errors   = [];
+        if ($clientId === '' || strlen($clientId) > 120) {
+            $errors[] = 'Enter the Client ID of your Intuit app.';
+        }
+        if ($secret === '' && ! $this->qbo->hasKeys()) {
+            $errors[] = 'Enter the Client Secret of your Intuit app.';
+        }
+        if (strlen($secret) > 120 || mb_strlen($item) > 100) {
+            $errors[] = 'One of the values is too long.';
+        }
+        if ($errors) {
+            return redirect()->to('/accounting')->withInput()->with('errors', $errors);
+        }
+        $this->qbo->saveKeys($clientId, $secret, (string) ($p['qbo_env'] ?? 'sandbox'), $item ?: QuickBooks::DEFAULT_ITEM);
+
+        return redirect()->to('/accounting')->with('success', 'QuickBooks keys saved.');
+    }
+
+    public function connect()
+    {
+        if (session('user_role') !== 'admin' || ! $this->qbo->hasKeys()) {
+            return redirect()->to('/accounting')->with('errors', ['Save the Client ID and Client Secret first (admins only).']);
+        }
+        $state = bin2hex(random_bytes(16));
+        session()->set('qbo_state', $state);
+
+        return redirect()->to($this->qbo->authorizeUrl($state));
+    }
+
+    /** Intuit sends the user back here (Redirect URI) after they authorize the app. */
+    public function callback()
+    {
+        $q     = $this->request->getGet();
+        $state = (string) session('qbo_state');
+        session()->remove('qbo_state');
+        if (! empty($q['error'])) {
+            return redirect()->to('/accounting')->with('errors', ['QuickBooks did not connect: ' . $q['error']]);
+        }
+        if ($state === '' || ! hash_equals($state, (string) ($q['state'] ?? '')) || empty($q['code']) || empty($q['realmId'])) {
+            return redirect()->to('/accounting')->with('errors', ['The QuickBooks answer was not valid. Try connecting again.']);
+        }
+        try {
+            $this->qbo->finishConnect((string) $q['code'], (string) $q['realmId']);
+        } catch (\Throwable $e) {
+            return redirect()->to('/accounting')->with('errors', [$e->getMessage()]);
+        }
+
+        return redirect()->to('/accounting')->with('success', 'Connected to QuickBooks' . ($this->qbo->companyName() ? ': ' . $this->qbo->companyName() : '') . '.');
+    }
+
+    public function disconnect()
+    {
+        if (session('user_role') !== 'admin') {
+            return redirect()->to('/accounting')->with('errors', ['Only admins can disconnect QuickBooks.']);
+        }
+        $this->qbo->disconnect();
+
+        return redirect()->to('/accounting')->with('success', 'QuickBooks disconnected.');
+    }
+
+    /** Sends one order to QuickBooks as an invoice (or updates the one sent before). */
+    public function send(int $id)
+    {
+        if (session('user_role') === 'dealer') {
+            throw PageNotFoundException::forPageNotFound();
+        }
+        $order = (new OrderModel())->find($id) ?? throw PageNotFoundException::forPageNotFound();
+        if (! $this->qbo->connected()) {
+            return redirect()->to('/accounting')->with('errors', ['Connect QuickBooks first.']);
+        }
+        try {
+            $r = $this->qbo->sendOrder($order);
+        } catch (\Throwable $e) {
+            $msg = mb_substr($e->getMessage(), 0, 480);
+            $this->qbo->saveLink('order', $id, ['status' => 'error', 'error' => $msg]);
+
+            return redirect()->to('/accounting')->with('errors', ["{$order['order_number']} was not sent: {$msg}"]);
+        }
+        $this->qbo->saveLink('order', $id, ['qbo_id' => $r['id'], 'doc_number' => $r['doc'], 'status' => 'sent', 'error' => null]);
+
+        return redirect()->to('/accounting')->with('success', "{$order['order_number']} " . ($r['updated'] ? 'updated' : 'sent') . " to QuickBooks as invoice {$r['doc']}.");
+    }
+}

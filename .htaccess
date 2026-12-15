@@ -1,0 +1,22 @@
+# Sirve la app desde /public cuando el dominio apunta a la raíz del proyecto
+# (p. ej. http://localhost/glasstrust/ o public_html en un hosting). Así .env, app/ y vendor/ no quedan expuestos.
+# Lo mejor en un hosting es que la raíz del dominio sea la carpeta public/ y este archivo no se use.
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Already sent to public/: stop here (avoids loops on servers like LiteSpeed that re-read this file).
+    RewriteRule ^public/ - [L]
+
+    # Real files (css, js, images…) live in public/.
+    # (%2 = this folder in the URL, so it also works when the project is in a subfolder like localhost/glasstrust/)
+    RewriteCond $1::%{REQUEST_URI} ^(.*)::(.*?)\1$
+    RewriteCond %{DOCUMENT_ROOT}%2public/$1 -f
+    RewriteRule ^(.*)$ public/$1 [L]
+
+    # Everything else goes to the app.
+    RewriteRule ^ public/index.php [L,QSA]
+
+    # Pass the Authorization header (API Basic auth).
+    RewriteCond %{HTTP:Authorization} .
+    RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+</IfModule>

@@ -1,0 +1,167 @@
+<?php
+use App\Models\OrderModel;
+
+/** @var \App\Libraries\QuickBooks $qbo */
+$fmt       = static fn ($d) => $d ? date('M j, Y', strtotime($d)) : '—';
+$connected = $qbo->connected();
+$sandbox   = $qbo->env() === 'sandbox';
+?>
+<?= $this->extend('layouts/dashboard') ?>
+
+<?= $this->section('content') ?>
+<div class="gt-card gt-settings mb-3" style="max-width:none">
+    <div class="gt-settings-grid">
+        <!-- Connection -->
+        <section class="gt-set-section">
+            <h2 class="gt-set-title"><i class="bi bi-plug"></i>QuickBooks Online</h2>
+            <?php if ($connected): ?>
+                <p class="mb-2"><span class="badge gt-st gt-st-approved"><i class="bi bi-check-circle me-1"></i>Connected</span>
+                    <?php if ($sandbox): ?><span class="badge gt-st gt-st-requested ms-1">Sandbox</span><?php endif ?></p>
+                <p class="mb-1"><strong><?= esc($qbo->companyName() ?: 'QuickBooks company') ?></strong></p>
+                <p class="text-muted small mb-3">Company ID <?= esc($qbo->realm()) ?> · every line goes as the product/service “<?= esc($qbo->itemName()) ?>”.</p>
+                <?php if ($isAdmin): ?>
+                    <form method="post" action="<?= site_url('accounting/disconnect') ?>" onsubmit="return confirm('Disconnect QuickBooks? Invoices already sent stay in QuickBooks.')">
+                        <?= csrf_field() ?>
+                        <button type="submit" class="btn btn-outline-danger btn-sm"><i class="bi bi-x-circle me-1"></i>Disconnect</button>
+                    </form>
+                <?php endif ?>
+            <?php else: ?>
+                <p class="mb-2"><span class="badge gt-st gt-st-draft"><i class="bi bi-circle me-1"></i>Not connected</span></p>
+                <p class="text-muted small">Information goes one way: from Glass Trust to QuickBooks. Orders are sent as invoices, and their customers are created in QuickBooks when they are missing.</p>
+                <?php if ($isAdmin && $qbo->hasKeys()): ?>
+                    <a href="<?= site_url('accounting/connect') ?>" class="btn btn-gt"><i class="bi bi-box-arrow-up-right me-1"></i>Connect with QuickBooks</a>
+                <?php elseif ($isAdmin): ?>
+                    <p class="small mb-0">Save the keys of your Intuit app first, then connect.</p>
+                <?php else: ?>
+                    <p class="small mb-0">An admin has to connect QuickBooks.</p>
+                <?php endif ?>
+            <?php endif ?>
+        </section>
+
+        <?php if ($isAdmin): ?>
+        <!-- Keys -->
+        <section class="gt-set-section">
+            <h2 class="gt-set-title"><i class="bi bi-key"></i>Intuit app keys</h2>
+            <form method="post" action="<?= site_url('accounting/keys') ?>" autocomplete="off">
+                <?= csrf_field() ?>
+                <div class="row g-2 mb-2">
+                    <div class="col-md-8">
+                        <label class="form-label" for="qbo_client_id">Client ID</label>
+                        <input class="form-control" id="qbo_client_id" name="qbo_client_id" maxlength="120" value="<?= esc(old('qbo_client_id', $qbo->clientId())) ?>" required>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label" for="qbo_env">Environment</label>
+                        <?php $env = old('qbo_env', $qbo->env()); ?>
+                        <select class="form-select" id="qbo_env" name="qbo_env">
+                            <option value="sandbox" <?= $env === 'sandbox' ? 'selected' : '' ?>>Sandbox (tests)</option>
+                            <option value="production" <?= $env === 'production' ? 'selected' : '' ?>>Production</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="mb-2">
+                    <label class="form-label" for="qbo_client_secret">Client Secret</label>
+                    <input type="password" class="form-control" id="qbo_client_secret" name="qbo_client_secret" maxlength="120" autocomplete="new-password"
+                           placeholder="<?= $qbo->hasKeys() ? '•••••••• (saved — leave blank to keep)' : 'From Keys & credentials' ?>">
+                    <div class="form-text">Stored encrypted. Changing the keys or the environment disconnects QuickBooks.</div>
+                </div>
+                <div class="mb-2">
+                    <label class="form-label" for="qbo_item_name">Product/service for the lines</label>
+                    <input class="form-control" id="qbo_item_name" name="qbo_item_name" maxlength="100" value="<?= esc(old('qbo_item_name', $qbo->itemName())) ?>">
+                    <div class="form-text">Found by name in QuickBooks, or created as a service.</div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label" for="qbo_redirect">Redirect URI <span class="text-muted">(add it in your Intuit app)</span></label>
+                    <div class="input-group">
+                        <input class="form-control" id="qbo_redirect" value="<?= esc($redirect) ?>" readonly>
+                        <button type="button" class="btn btn-outline-secondary" onclick="navigator.clipboard.writeText(document.getElementById('qbo_redirect').value)" title="Copy"><i class="bi bi-clipboard"></i></button>
+                    </div>
+                </div>
+                <button type="submit" class="btn btn-gt"><i class="bi bi-check-lg me-1"></i>Save keys</button>
+            </form>
+        </section>
+        <?php endif ?>
+    </div>
+</div>
+
+<?php if ($connected && $orders): ?>
+<div data-gt-datatable>
+    <div class="gt-toolbar">
+        <div class="gt-search gt-dt-search">
+            <i class="bi bi-search"></i>
+            <input type="search" placeholder="Search orders: order #, PO, customer, QuickBooks status…" autocomplete="off" spellcheck="false" aria-label="Search orders">
+            <kbd class="gt-kbd" title="Press / to search">/</kbd>
+            <button type="button" class="gt-search-clear" aria-label="Clear search" hidden><i class="bi bi-x-lg"></i></button>
+        </div>
+        <label class="gt-dt-lengthbox">Show
+            <select class="form-select form-select-sm gt-dt-length">
+                <option value="10" selected>10</option><option value="25">25</option><option value="50">50</option><option value="100">100</option><option value="0">All</option>
+            </select>
+        </label>
+    </div>
+
+    <div class="gt-card p-0 table-responsive" style="max-width:none">
+        <table class="table table-hover align-middle gt-dt-table">
+            <thead class="table-light">
+                <tr>
+                    <th data-sort="text">Order</th>
+                    <th data-sort="text">PO</th>
+                    <th data-sort="text">Customer</th>
+                    <th data-sort="text">Created</th>
+                    <th data-sort="num" class="text-end">Total</th>
+                    <th data-sort="text">Status</th>
+                    <th data-sort="text">QuickBooks</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody>
+            <?php foreach ($orders as $o):
+                $l = $links[(int) $o['id']] ?? null; ?>
+                <tr>
+                    <td class="text-nowrap fw-semibold"><a href="<?= site_url("orders/{$o['id']}") ?>" class="gt-po"><?= esc($o['order_number']) ?></a></td>
+                    <td class="text-nowrap"><?= esc($o['po_number']) ?></td>
+                    <td class="text-nowrap"><?= esc($o['client_name']) ?><?php if ($o['client_company']): ?> <span class="text-muted small"><?= esc($o['client_company']) ?></span><?php endif ?></td>
+                    <td class="text-nowrap" data-sort="<?= esc($o['created_at']) ?>"><?= $fmt($o['created_at']) ?></td>
+                    <td class="text-end fw-semibold text-nowrap" data-sort="<?= (float) $o['total'] ?>">$<?= number_format((float) $o['total'], 2) ?></td>
+                    <td><?= OrderModel::badge($o['status']) ?></td>
+                    <td>
+                        <?php if (! $l): ?>
+                            <span class="text-muted small">Not sent</span>
+                        <?php elseif ($l['status'] === 'error'): ?>
+                            <span class="badge gt-st gt-st-rejected" title="<?= esc($l['error'], 'attr') ?>"><i class="bi bi-exclamation-triangle me-1"></i>Error</span>
+                            <?php if ($l['qbo_id']): ?><div class="small text-muted">Invoice <?= esc($l['doc_number']) ?> sent before</div><?php endif ?>
+                            <div class="small text-danger text-wrap" style="max-width:22rem"><?= esc($l['error']) ?></div>
+                        <?php else: ?>
+                            <span class="badge gt-st gt-st-approved"><i class="bi bi-check-circle me-1"></i>Invoice <?= esc($l['doc_number']) ?></span>
+                            <div class="small text-muted"><?= $fmt($l['updated_at']) ?></div>
+                        <?php endif ?>
+                    </td>
+                    <td class="text-end text-nowrap">
+                        <?php if ($o['status'] !== 'cancelled'): ?>
+                        <form method="post" action="<?= site_url("accounting/orders/{$o['id']}/send") ?>" class="d-inline">
+                            <?= csrf_field() ?>
+                            <button type="submit" class="btn btn-sm <?= $l && $l['qbo_id'] ? 'btn-outline-secondary' : 'btn-gt' ?>" title="<?= $l && $l['qbo_id'] ? 'Update the invoice in QuickBooks' : 'Send to QuickBooks as an invoice' ?>">
+                                <i class="bi bi-send me-1"></i><?= $l && $l['qbo_id'] ? 'Update' : 'Send' ?>
+                            </button>
+                        </form>
+                        <?php endif ?>
+                    </td>
+                </tr>
+            <?php endforeach ?>
+                <tr data-dt-nomatch hidden><td colspan="8" class="text-center text-muted py-5"><i class="bi bi-search d-block fs-3 mb-2 text-info"></i>No orders match your search.</td></tr>
+            </tbody>
+        </table>
+    </div>
+
+    <div class="gt-dt-footer">
+        <div class="gt-dt-info text-muted"></div>
+        <div class="gt-dt-pager"></div>
+    </div>
+</div>
+<?php elseif ($connected): ?>
+    <div class="gt-empty">
+        <i class="bi bi-calculator"></i>
+        <h2 class="h4">No orders to send</h2>
+        <p class="text-muted mb-0">Orders appear here once a quote is passed to order.</p>
+    </div>
+<?php endif ?>
+<?= $this->endSection() ?>

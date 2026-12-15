@@ -1,0 +1,185 @@
+<?php
+
+namespace App\Controllers;
+
+use App\Models\ClientModel;
+use App\Models\GlassModel;
+use App\Models\OrderModel;
+use App\Models\QuoteItemModel;
+use App\Models\QuoteModel;
+use CodeIgniter\Exceptions\PageNotFoundException;
+
+class Orders extends BaseController
+{
+    public function index()
+    {
+        // Dealers only see their own client's orders.
+        $orders = (new OrderModel())->listing(session('user_role') === 'dealer' ? (int) ($this->dealerClient()['id'] ?? 0) : null);
+
+        return view('orders/index', [
+            'active' => 'orders',
+            'title'  => 'Orders',
+            'orders' => $orders,
+            'racks'  => OrderModel::racksFor(array_column($orders, 'quote_id')),
+        ]);
+    }
+
+    /** The order opened like a quote: items and customer are locked, only notes, delivery and the extra charge can change. */
+    public function edit(int $id)
+    {
+        $order = (new OrderModel())->find($id) ?? throw PageNotFoundException::forPageNotFound();
+        $quote = $this->quoteOf($order);
+        // Replacement glass made in the shop is not part of what the customer bought.
+        $items = (new QuoteItemModel())->where('quote_id', $quote['id'])->where('replaces_item_id', null)->orderBy('position')->findAll();
+
+        $glassIds = array_map('intval', array_column($items, 'glass_id'));
+        $glass    = $glassIds ? (new GlassModel())->whereIn('id', $glassIds)->findAll() : [];
+        $clients  = $quote['client_id'] ? array_filter([(new ClientModel())->find($quote['client_id'])]) : [];
+
+        return view('quotes/form', [
+            'active'     => 'orders',
+            'title'      => 'Order ' . $order['order_number'],
+            'quote'      => $quote,
+            'items'      => $items,
+            'glassList'  => $glass,
+            'clients'    => array_values($clients),
+            'nextPo'     => $quote['po_number'],
+            'order'      => $order,
+            'orderEdit'  => true, // dealers only save the project, job site and notes (see update)
+            'limits'     => null,
+            'defaultTax' => (float) $quote['tax_percent'],
+            'orderRacks' => OrderModel::racksFor([(int) $quote['id']])[(int) $quote['id']] ?? [],
+        ]);
+    }
+
+    /** Printable delivery ticket: every line with a barcode of its glass code (GL-000123). */
+    public function delivery(int $id)
+    {
+        $order  = (new OrderModel())->find($id) ?? throw PageNotFoundException::forPageNotFound();
+        $quote  = $this->quoteOf($order);
+        if (! $this->canEdit()) {
+            return $this->response->setStatusCode(403)->setBody('Dealers can only view their orders.');
+        }
+        $items  = (new QuoteItemModel())->where('quote_id', $quote['id'])->orderBy('position')->findAll();
+        $client = $quote['client_id'] ? (new ClientModel())->find($quote['client_id']) : null;
+
+        // Where each piece is: [item_id => [rack code => [units]]].
+        $placed = [];
+        $rows   = $items ? \Config\Database::connect()->table('rack_pieces p')->select('p.item_id, p.unit, r.code')->join('racks r', 'r.id = p.rack_id')
+            ->whereIn('p.item_id', array_column($items, 'id'))->orderBy('r.code')->orderBy('p.unit')->get()->getResultArray() : [];
+        foreach ($rows as $r) {
+            $placed[(int) $r['item_id']][$r['code']][] = (int) $r['unit'];
+        }
+
+        return view('orders/delivery', ['order' => $order, 'quote' => $quote, 'items' => $items, 'client' => $client,
+            'placed' => $placed, 'racks' => OrderModel::racksFor([(int) $quote['id']])[(int) $quote['id']] ?? []]);
+    }
+
+    /** Saves the order's project, job site, notes, delivery and extra charge, and recomputes the total. */
+    public function update(int $id)
+    {
+        $order = (new OrderModel())->find($id) ?? throw PageNotFoundException::forPageNotFound();
+        $this->quoteOf($order);
+        $quotes = new QuoteModel();
+        $quote  = $quotes->find($order['quote_id']) ?? throw PageNotFoundException::forPageNotFound();
+
+        $p        = $this->request->getPost();
+        $num      = static fn ($v) => is_numeric($v) ? (float) $v : null;
+        $delivery = $num($p['delivery_price'] ?? 0) ?? 0.0;
+        $extra    = $num($p['extra_amount'] ?? 0) ?? 0.0;
+        $extraLbl = trim((string) ($p['extra_label'] ?? ''));
+        $notes    = trim((string) ($p['notes'] ?? ''));
+        $project  = trim((string) ($p['project_name'] ?? ''));
+        $address  = trim((string) ($p['job_address'] ?? ''));
+        $errors   = [];
+        if (mb_strlen($project) > 150 || mb_strlen($address) > 255) {
+            $errors[] = 'The project name (150) or job site address (255) is too long.';
+        }
+        if ($delivery < 0 || $delivery > 9999999 || $extra < 0 || $extra > 9999999) {
+            $errors[] = 'Delivery and the extra charge must be between 0 and 9,999,999.';
+        }
+        if (mb_strlen($extraLbl) > 60) {
+            $errors[] = 'The extra charge label is too long (60 characters max).';
+        }
+        if (mb_strlen($notes) > 2000) {
+            $errors[] = 'The notes are too long (2000 characters max).';
+        }
+        if ($errors) {
+            return $this->json(['ok' => false, 'errors' => $errors], 422);
+        }
+        if ($extra > 0 && $extraLbl === '') {
+            $extraLbl = 'Extra charge';
+        }
+        $delivery = round($delivery, 2);
+        $extra    = round($extra, 2);
+
+        // Items, discount and tax stay as they are: delivery and the extra charge are added after tax.
+        $total = round((float) $quote['subtotal'] - (float) $quote['discount_amount'] + (float) $quote['tax_amount'] + $delivery + $extra, 2);
+        $fields = [
+            'notes'          => $notes !== '' ? $notes : null,
+            'project_name'   => $project !== '' ? $project : null,
+            'job_address'    => $address !== '' ? $address : null,
+        ];
+        if (! $this->canEdit()) {
+            // A dealer only changes the project, job site and notes: delivery and the extra charge stay as staff set them.
+            $quotes->update($quote['id'], $fields);
+
+            return $this->json(['ok' => true, 'message' => "Order {$order['order_number']} updated.", 'po_number' => $quote['po_number']]);
+        }
+        $quotes->update($quote['id'], $fields + [
+            'delivery_price' => $delivery,
+            'extra_label'    => $extra > 0 ? $extraLbl : null,
+            'extra_amount'   => $extra,
+            'total'          => $total,
+        ]);
+
+        return $this->json(['ok' => true, 'message' => "Order {$order['order_number']} updated.", 'po_number' => $quote['po_number']]);
+    }
+
+    /** Undoes "Pass to order": the order is removed and the quote goes back to Quotes, editable again. */
+    public function toQuote(int $id)
+    {
+        $orders = new OrderModel();
+        $order  = $orders->find($id) ?? throw PageNotFoundException::forPageNotFound();
+        if (! in_array(session('user_role'), ['admin', 'user'], true)) {
+            return redirect()->to("/orders/{$id}")->with('errors', ['Only admins and users can return an order to quotes.']);
+        }
+        // The admin code from Settings is required (checked here, on the server).
+        if ($error = $this->adminCodeError()) {
+            return redirect()->to("/orders/{$id}")->with('code_error', $error);
+        }
+
+        $quote = (new QuoteModel())->find($order['quote_id']);
+        $orders->delete($id);
+        \Config\Database::connect()->query('DELETE FROM rack_pieces WHERE item_id IN (SELECT id FROM quote_items WHERE quote_id = ?)', [$order['quote_id']]);
+        (new QuoteItemModel())->where('quote_id', $order['quote_id'])->set(['status' => null, 'box_id' => null, 'cut_qty' => 0, 'cut_units' => null])->update();
+        // Sheets that were fully cut with these pieces put their Glass Sheet back in stock.
+        foreach ((new QuoteItemModel())->where('quote_id', $order['quote_id'])->findColumn('uid') ?? [] as $uid) {
+            (new \App\Models\BoxSheetModel())->syncFor((string) $uid);
+        }
+
+        return redirect()->to("/quotes/{$order['quote_id']}/edit")
+            ->with('success', "Order {$order['order_number']} was returned to quotes. Quote " . ($quote['po_number'] ?? '') . ' can be edited again.');
+    }
+
+    /** The order's quote, or 404 when it is missing or belongs to another client than the signed-in dealer's. */
+    private function quoteOf(array $order): array
+    {
+        $quote = (new QuoteModel())->find($order['quote_id']);
+        if (! $quote || $this->notDealersClient($quote['client_id'])) {
+            throw PageNotFoundException::forPageNotFound();
+        }
+
+        return $quote;
+    }
+
+    private function canEdit(): bool
+    {
+        return session('user_role') !== 'dealer';
+    }
+
+    private function json(array $payload, int $status = 200)
+    {
+        return $this->response->setStatusCode($status)->setJSON($payload + ['csrf' => ['name' => csrf_token(), 'hash' => csrf_hash()]]);
+    }
+}

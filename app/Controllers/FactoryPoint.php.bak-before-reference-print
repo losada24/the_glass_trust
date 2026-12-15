@@ -1,0 +1,360 @@
+<?php
+
+namespace App\Controllers;
+
+use App\Models\ClientModel;
+use App\Models\OrderModel;
+use App\Models\QuoteItemModel;
+use App\Models\QuoteModel;
+use App\Models\RackModel;
+
+/**
+ * Factory Point, on the shop floor. Production: scan a glass code (GL-000123) to see everything about
+ * that glass. Delivery: find an order by its PO.
+ */
+class FactoryPoint extends BaseController
+{
+    public function index()
+    {
+        $mode  = in_array($this->request->getGet('mode'), ['delivery', 'racks'], true) ? $this->request->getGet('mode') : 'production';
+        $q     = strtoupper(trim((string) $this->request->getGet('q')));
+        $order = null;
+        $glass = null;
+        $rack  = null;
+
+        if ($q !== '' && $mode === 'production') {
+            $glass = $this->glass($q);
+        } elseif ($q !== '') {
+            // Racks and Delivery both scan a rack label.
+            $rack = $this->rackInfo(RackModel::normalize($q));
+        }
+
+        return view('factory/index', [
+            'active' => 'factory',
+            'title'  => 'Factory Point',
+            'mode'   => $mode,
+            'q'      => $q,
+            'order'  => $order,
+            'glass'  => $glass,
+            'rack'   => $rack,
+            'racks'  => $glass || $mode !== 'production' ? (new RackModel())->occupancy() : [],
+            'load'   => $mode === 'delivery' ? $this->lastLoad() : null,
+        ]);
+    }
+
+    /** A rack by its code with the pieces in it (glass code, unit, size, PO). */
+    private function rackInfo(string $code): ?array
+    {
+        $rack = (new RackModel())->where('code', $code)->first();
+        if (! $rack) {
+            return null;
+        }
+        $rack['pieces'] = \Config\Database::connect()->table('rack_pieces p')
+            ->select('p.id, p.unit, p.client_name, p.placed_at, i.uid, i.quantity, i.width, i.height, i.mark, i.glass_label, i.status, q.po_number, o.order_number, o.status AS order_status,
+                      (SELECT MAX(d.delivered_at) FROM delivered_pieces d WHERE d.item_id = p.item_id AND d.unit = p.unit) AS delivered_at')
+            ->join('quote_items i', 'i.id = p.item_id')
+            ->join('quotes q', 'q.id = i.quote_id')
+            ->join('orders o', 'o.quote_id = q.id', 'left')
+            ->where('p.rack_id', $rack['id'])
+            ->orderBy('q.po_number')->orderBy('i.position')->orderBy('p.unit')
+            ->get()->getResultArray();
+
+        return $rack;
+    }
+
+    /** Racks mode: empty a rack so it can be filled with another order. */
+    public function emptyRack(int $id)
+    {
+        $rack = (new RackModel())->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $db   = \Config\Database::connect();
+        $n    = $db->table('rack_pieces')->where('rack_id', $id)->countAllResults();
+        $db->table('rack_pieces')->where('rack_id', $id)->delete();
+
+        return redirect()->to('/factory-point?mode=racks&q=' . rawurlencode($rack['code']))
+            ->with('success', "Rack {$rack['code']} is empty" . ($n ? ": {$n} piece" . ($n === 1 ? '' : 's') . ' taken out.' : '.') . ' It can take another order now.');
+    }
+
+    /**
+     * Delivery: the rack scanned is being loaded on the truck. Its pieces are delivered (the rack keeps them until it is
+     * emptied by hand in Racks); a line is "Delivered" when all its pieces are, and the order too when all its lines are.
+     */
+    public function deliverRack(int $id)
+    {
+        $rack   = (new RackModel())->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $db     = \Config\Database::connect();
+        $pieces = $db->table('rack_pieces p')->select('p.*')->where('p.rack_id', $id)
+            ->where('NOT EXISTS (SELECT 1 FROM delivered_pieces d WHERE d.item_id = p.item_id AND d.unit = p.unit)')
+            ->get()->getResultArray();
+        $back   = redirect()->to('/factory-point?mode=delivery&q=' . rawurlencode($rack['code']));
+        if (! $pieces) {
+            $any = $db->table('rack_pieces')->where('rack_id', $id)->countAllResults();
+
+            return $back->with('errors', [$any ? "{$rack['code']} was already loaded: all its pieces are delivered." : "{$rack['code']} is empty: nothing to load."]);
+        }
+        $load = bin2hex(random_bytes(8));
+        $now  = date('Y-m-d H:i:s');
+        $db->transStart();
+        foreach ($pieces as $p) {
+            $db->table('delivered_pieces')->insert(['load_id' => $load, 'item_id' => $p['item_id'], 'unit' => $p['unit'], 'rack_id' => $id, 'rack_code' => $rack['code'],
+                'client_key' => $p['client_key'], 'client_name' => $p['client_name'], 'placed_at' => $p['placed_at'], 'placed_by' => $p['placed_by'],
+                'delivered_at' => $now, 'delivered_by' => session('user_id')]);
+        }
+        $msgs = $this->syncDelivered(array_unique(array_map('intval', array_column($pieces, 'item_id'))));
+        $db->transComplete();
+        session()->set('last_load', $load);
+        $n = count($pieces);
+
+        return $back->with('success', implode(' ', array_merge(["{$rack['code']} loaded: {$n} piece" . ($n === 1 ? '' : 's') . ' delivered.'], $msgs)));
+    }
+
+    /** Undo the last rack loaded: its pieces are no longer delivered and the statuses go back. */
+    public function undoLoad()
+    {
+        $load = (string) $this->request->getPost('load');
+        $db   = \Config\Database::connect();
+        $rows = $load !== '' ? $db->table('delivered_pieces')->where('load_id', $load)->get()->getResultArray() : [];
+        $back = redirect()->to('/factory-point?mode=delivery');
+        if (! $rows) {
+            return $back->with('errors', ['Nothing to undo.']);
+        }
+        $orders = new OrderModel();
+        $items  = new QuoteItemModel();
+        $db->transStart();
+        $db->table('delivered_pieces')->where('load_id', $load)->delete();
+        $itemIds  = array_unique(array_map('intval', array_column($rows, 'item_id')));
+        $quoteIds = array_unique(array_map('intval', array_column($items->select('quote_id')->whereIn('id', $itemIds)->findAll(), 'quote_id')));
+        foreach ($quoteIds as $quoteId) {
+            $order = $orders->where('quote_id', $quoteId)->first();
+            if ($order && $order['status'] === 'delivered') {
+                $orders->update($order['id'], ['status' => 'ready']);
+                (new \App\Models\NotificationModel())->closeForQuote($quoteId, 'order_delivered');
+            }
+            $ready = $order && in_array($order['status'], ['ready', 'delivered'], true);
+            $items->whereIn('id', $itemIds)->where('quote_id', $quoteId)->where('status', 'delivered')->set('status', $ready ? 'ready' : 'cut')->update();
+        }
+        $db->transComplete();
+        session()->remove('last_load');
+        $code = $rows[0]['rack_code'];
+
+        return redirect()->to('/factory-point?mode=delivery&q=' . rawurlencode((string) $code))->with('success', 'Load undone: ' . count($rows) . (count($rows) === 1 ? ' piece' : ' pieces') . " of {$code} " . (count($rows) === 1 ? 'is' : 'are') . ' no longer delivered.');
+    }
+
+    /** Lines whose pieces are all delivered become "Delivered"; an order with every line delivered too. */
+    private function syncDelivered(array $itemIds): array
+    {
+        $db       = \Config\Database::connect();
+        $items    = new QuoteItemModel();
+        $orders   = new OrderModel();
+        $msgs     = [];
+        $quoteIds = [];
+        foreach ($items->whereIn('id', $itemIds)->findAll() as $line) {
+            $quoteIds[(int) $line['quote_id']] = true;
+            $done = $db->table('delivered_pieces')->where('item_id', $line['id'])->countAllResults();
+            if ($done >= max(1, (int) $line['quantity']) && $line['status'] !== 'delivered') {
+                $items->update($line['id'], ['status' => 'delivered']);
+            }
+        }
+        foreach (array_keys($quoteIds) as $quoteId) {
+            $order = $orders->where('quote_id', $quoteId)->first();
+            if (! $order || $order['status'] === 'delivered') {
+                continue;
+            }
+            $left = $items->where('quote_id', $quoteId)->groupStart()->where('status !=', 'delivered')->orWhere('status', null)->groupEnd()->countAllResults();
+            if ($left === 0) {
+                $orders->update($order['id'], ['status' => 'delivered']);
+                $notes = new \App\Models\NotificationModel();
+                $notes->closeForQuote($quoteId, 'order_ready');
+                $po = (string) ((new QuoteModel())->find($quoteId)['po_number'] ?? '');
+                $notes->toStaff(['type' => 'order_delivered', 'title' => "{$order['order_number']} delivered", 'body' => "PO {$po}: every piece was loaded for delivery.", 'url' => "orders/{$order['id']}", 'quote_id' => $quoteId]);
+                $msgs[] = "Order {$order['order_number']} is delivered.";
+            }
+        }
+
+        return $msgs;
+    }
+
+    /** The last rack loaded in this session, for the Undo button. */
+    private function lastLoad(): ?array
+    {
+        $load = (string) session('last_load');
+        if ($load === '') {
+            return null;
+        }
+        $row = \Config\Database::connect()->table('delivered_pieces')->select('load_id, rack_code, MAX(delivered_at) AS at, COUNT(*) AS pieces')
+            ->where('load_id', $load)->groupBy('load_id, rack_code')->get()->getRowArray();
+
+        return $row ?: null;
+    }
+
+    /** A glass is ready for production once its box was sent to the machine (green box). */
+    private function ready(array $line): bool
+    {
+        $box = $line['box_id'] ? (new \App\Models\ProductionBoxModel())->find($line['box_id']) : null;
+
+        return $box && $box['status'] === 'production';
+    }
+
+    /** A glass line by its code, with its quote, order, customer, box and glass type. */
+    private function glass(string $code): ?array
+    {
+        $db  = \Config\Database::connect();
+        $row = $db->table('quote_items i')
+            ->select('i.*, q.po_number, q.project_name, q.job_address, q.client_id, q.walkin_name, q.walkin_company, q.walkin_phone, q.walkin_email, q.walkin_address, q.walkin_tax_exempt, q.walkin_tax_id,
+                      o.id AS order_id, o.order_number, o.status AS order_status, o.created_at AS ordered_at,
+                      b.box_number, b.status AS box_status, b.produced_at,
+                      g.thickness, g.laminate, g.interior_glass, g.exterior_tint, g.glass_type')
+            ->join('quotes q', 'q.id = i.quote_id')
+            ->join('orders o', 'o.quote_id = q.id', 'left')
+            ->join('production_boxes b', 'b.id = i.box_id', 'left')
+            ->join('glass g', 'g.id = i.glass_id', 'left')
+            ->where('i.uid', $code)
+            ->get()->getRowArray();
+        if (! $row) {
+            return null;
+        }
+        $client      = $row['client_id'] ? (new ClientModel())->find($row['client_id']) : null;
+        $row['cust'] = QuoteModel::customer($row, $client);
+        // Its place in the order: line N of M.
+        $row['line_no']    = 1 + $db->table('quote_items')->where('quote_id', $row['quote_id'])->where('position <', $row['position'])->countAllResults();
+        $row['line_count'] = $db->table('quote_items')->where('quote_id', $row['quote_id'])->countAllResults();
+        // Rack of each piece: [item_id][unit] => rack code.
+        $placed = [];
+        foreach ($db->table('rack_pieces p')->select('p.item_id, p.unit, r.code')->join('racks r', 'r.id = p.rack_id')
+            ->join('quote_items i', 'i.id = p.item_id')->where('i.quote_id', $row['quote_id'])->orderBy('p.id')->get()->getResultArray() as $rp) {
+            $placed[$rp['item_id']][(int) $rp['unit']] = $rp['code'];
+        }
+        $row['racked'] = array_values($placed[$row['id']] ?? []);
+        // Every piece of the PO, one row per unit (a line of 10 gives 10 rows).
+        $row['pieces'] = [];
+        foreach ($db->table('quote_items')->where('quote_id', $row['quote_id'])->orderBy('position')->get()->getResultArray() as $n => $l) {
+            $cut = QuoteItemModel::cutUnits($l);
+            for ($u = 1; $u <= (int) $l['quantity']; $u++) {
+                $row['pieces'][] = ['id' => (int) $l['id'], 'line' => $n + 1, 'unit' => $u, 'qty' => (int) $l['quantity'], 'uid' => $l['uid'], 'label' => $l['glass_label'], 'description' => $l['description'],
+                    'width' => $l['width'], 'height' => $l['height'], 'mark' => $l['mark'], 'status' => $l['status'] ?: 'ordered',
+                    'cut' => in_array($u, $cut, true), 'current' => $l['id'] === $row['id'], 'rack' => $placed[$l['id']][$u] ?? null];
+            }
+        }
+
+        return $row;
+    }
+
+    /** Where to go back to: the glass on screen (the piece acted on can be another line of the same PO). */
+    private function backTo(array $line)
+    {
+        $q = strtoupper((string) $this->request->getPost('back'));
+        if (! preg_match('/^[A-Z0-9-]{1,40}$/', $q)) {
+            $q = (string) $line['uid'];
+        }
+
+        return redirect()->to('/factory-point?mode=production&q=' . rawurlencode($q));
+    }
+
+    /** Mark as cut: the next piece of the line not cut yet; the line becomes "Cut" when all its pieces are. */
+    public function cut(int $id)
+    {
+        $items = new QuoteItemModel();
+        $line  = $items->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $back  = $this->backTo($line);
+        $qty   = (int) $line['quantity'];
+        $cut   = QuoteItemModel::cutUnits($line);
+        $free  = array_values(array_diff(range(1, max(1, $qty)), $cut));
+        if (! $this->ready($line)) {
+            return $back->with('errors', ["{$line['uid']} is not ready for production. Check with the manager."]);
+        }
+        if (! in_array($line['status'] ?: 'ordered', ['ordered', 'in_production'], true) || ! $free) {
+            return $back->with('errors', ["All {$qty} piece" . ($qty === 1 ? '' : 's') . " of {$line['uid']} are already cut."]);
+        }
+        $cut[] = $free[0];
+        sort($cut);
+        $items->update($id, ['cut_units' => json_encode($cut), 'cut_qty' => count($cut)] + (count($cut) >= $qty ? ['status' => 'cut'] : []));
+        $sheets = (new \App\Models\BoxSheetModel())->syncFor((string) $line['uid']);
+        $ready  = (new \App\Models\OrderModel())->syncReady((int) $line['quote_id']);
+
+        return $back->with('success', implode(' ', array_filter(array_merge(["{$line['uid']}: piece {$free[0]} of {$qty} marked as cut" . (count($cut) >= $qty ? ' · line complete.' : '.')], $sheets, [$ready]))));
+    }
+
+    /** Unmark cut: one piece (unit) of the line, or the last one cut when no unit is given. */
+    public function uncut(int $id)
+    {
+        $items = new QuoteItemModel();
+        $line  = $items->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $back  = $this->backTo($line);
+        $cut   = QuoteItemModel::cutUnits($line);
+        $unit  = (int) $this->request->getPost('unit') ?: (int) end($cut);
+        if (! in_array($unit, $cut, true) || ! in_array($line['status'] ?: 'ordered', ['ordered', 'in_production', 'cut', 'ready'], true)) {
+            return $back;
+        }
+        $cut  = array_values(array_diff($cut, [$unit]));
+        $data = ['cut_units' => json_encode($cut), 'cut_qty' => count($cut)];
+        if (in_array($line['status'], ['cut', 'ready'], true)) {
+            // Back to the status it had before cutting: In production once its box was exported.
+            $box            = $line['box_id'] ? (new \App\Models\ProductionBoxModel())->find($line['box_id']) : null;
+            $data['status'] = $box && $box['status'] === 'production' ? 'in_production' : 'ordered';
+        }
+        $items->update($id, $data);
+        $sheets = (new \App\Models\BoxSheetModel())->syncFor((string) $line['uid']);
+        $ready  = (new \App\Models\OrderModel())->syncReady((int) $line['quote_id']);
+
+        return $back->with('success', implode(' ', array_filter(array_merge(["{$line['uid']}: piece {$unit} of {$line['quantity']} is no longer cut."], $sheets, [$ready]))));
+    }
+
+    /** A 4 x 2 in label for the glass: logo, glass code barcode, size, glass and order. */
+    public function label(int $id)
+    {
+        $line = (new QuoteItemModel())->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+
+        return view('factory/label', ['g' => $this->glass((string) $line['uid'])]);
+    }
+
+    /**
+     * Put in rack: one more piece of the line goes into the rack scanned or picked. A rack only holds pieces
+     * of one customer; a rack with another customer's glass is refused with an alert.
+     */
+    public function rack(int $id)
+    {
+        $line = (new QuoteItemModel())->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $back = $this->backTo($line);
+        if (! $this->ready($line)) {
+            return $back->with('errors', ["{$line['uid']} is not ready for production. Check with the manager."]);
+        }
+        $code = RackModel::normalize((string) $this->request->getPost('rack'));
+        $rack = $code !== '' ? (new RackModel())->where('code', $code)->where('is_active', 1)->first() : null;
+        if (! $rack) {
+            return $back->with('rack_alert', $code === '' ? 'Scan or pick a rack first.' : "Rack {$code} does not exist. Add it in Racks.");
+        }
+        $g      = $this->glass((string) $line['uid']);
+        $qty    = (int) $line['quantity'];
+        $inRack = array_map('intval', array_column(\Config\Database::connect()->table('rack_pieces')->select('unit')->where('item_id', $id)->get()->getResultArray(), 'unit'));
+        $free   = array_values(array_diff(range(1, max(1, $qty)), $inRack));
+        if (! $free) {
+            return $back->with('rack_alert', "All {$qty} piece" . ($qty === 1 ? '' : 's') . " of {$line['uid']} are already in a rack.");
+        }
+        $key    = RackModel::clientKey($g);
+        $name   = trim($g['cust']['company'] !== '' ? $g['cust']['company'] . ' (' . $g['cust']['name'] . ')' : $g['cust']['name']);
+        $db     = \Config\Database::connect();
+        $other  = $db->table('rack_pieces')->where('rack_id', $rack['id'])->where('client_key !=', $key)->get()->getRowArray();
+        if ($other) {
+            return $back->with('rack_alert', "{$rack['code']} has glass of {$other['client_name']}. A rack can only hold glass of one customer: pick an empty rack or one of {$name}.");
+        }
+        $n = $free[0];
+        $db->table('rack_pieces')->insert(['rack_id' => $rack['id'], 'item_id' => $id, 'unit' => $n, 'client_key' => $key, 'client_name' => $name,
+            'placed_at' => date('Y-m-d H:i:s'), 'placed_by' => session('user_id')]);
+
+        return $back->with('success', "{$line['uid']}: piece {$n} of {$qty} put in {$rack['code']}.");
+    }
+
+    /** Remove from rack: one piece (unit) of the line, or the last one placed; the rack is free again when empty. */
+    public function unrack(int $id)
+    {
+        $line = (new QuoteItemModel())->find($id) ?? throw \CodeIgniter\Exceptions\PageNotFoundException::forPageNotFound();
+        $db   = \Config\Database::connect();
+        $unit = (int) $this->request->getPost('unit');
+        $q    = $db->table('rack_pieces p')->select('p.id, p.unit, r.code')->join('racks r', 'r.id = p.rack_id')->where('p.item_id', $id);
+        $row  = ($unit ? $q->where('p.unit', $unit) : $q->orderBy('p.id', 'DESC'))->get()->getRowArray();
+        if ($row) {
+            $db->table('rack_pieces')->where('id', $row['id'])->delete();
+        }
+
+        return $this->backTo($line)->with('success', $row ? "{$line['uid']}: piece {$row['unit']} taken out of {$row['code']}." : 'Nothing to take out.');
+    }
+}

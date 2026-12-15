@@ -1,0 +1,64 @@
+<?php
+$num     = static fn ($v) => rtrim(rtrim(number_format((float) $v, 3, '.', ''), '0'), '.');
+// weight_lb is the whole line; the label goes on one piece.
+$company = gt_setting('app_name', 'Glass Trust');
+$cust    = trim($g['cust']['company'] !== '' ? $g['cust']['company'] : $g['cust']['name']);
+?>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title><?= esc($g['uid']) ?> · Label</title>
+<style>
+    /* One 4 x 2 in label (landscape), for a thermal label printer. */
+    @page { size: 4in 2in; margin: 0; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: #fff; color: #000; font-family: Arial, Helvetica, sans-serif; }
+    .label { width: 4in; height: 2in; padding: .09in .12in; display: grid; grid-template-rows: auto auto 1fr; gap: .03in; overflow: hidden; }
+    .top { display: flex; align-items: center; justify-content: space-between; gap: .08in; border-bottom: 1.5px solid #000; padding-bottom: .04in; }
+    .top img { height: .42in; width: auto; }
+    .top .code { text-align: right; font-weight: 800; font-size: 15pt; letter-spacing: .02em; line-height: 1; }
+    .top .code small { display: block; font-size: 7pt; font-weight: 700; letter-spacing: 0; margin-top: 2px; }
+    .mid { display: grid; grid-template-columns: 1.25fr 1fr; gap: .1in; min-height: 0; }
+    .size { font-size: 14.5pt; font-weight: 800; line-height: 1.05; white-space: nowrap; }
+    .size span { font-size: 9pt; font-weight: 700; }
+    .glass { font-size: 7.5pt; font-weight: 700; line-height: 1.15; margin-top: 2px; }
+    .desc { font-size: 7pt; line-height: 1.2; margin-top: 2px; }
+    .info { font-size: 7pt; line-height: 1.3; }
+    .info b { display: inline-block; min-width: .46in; }
+    .info div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .bc { text-align: center; align-self: end; }
+    .bc svg { width: 100%; height: .3in; display: block; }
+    .bc div { font-size: 7pt; font-weight: 700; letter-spacing: .1em; }
+    /* QR code (Settings → Printed codes): square, beside its code. */
+    .bc.is-qr { display: flex; align-items: center; justify-content: center; gap: .14in; }
+    .bc.is-qr svg { width: .56in !important; height: .56in !important; margin: 0 !important; }
+    .bc.is-qr div { font-size: 12pt; letter-spacing: .06em; }
+    @media screen { body { background: #e9edf0; padding: 24px; } .label { background: #fff; box-shadow: 0 2px 10px rgba(0,0,0,.2); margin: 0 auto; } }
+</style>
+</head>
+<body>
+<div class="label">
+    <div class="top">
+        <img src="<?= gt_asset('logo') ?>" alt="<?= esc($company) ?>">
+        <div class="code"><?= esc($g['uid']) ?><small><?= esc($g['po_number']) ?><?= $g['order_number'] ? ' · ' . esc($g['order_number']) : '' ?></small></div>
+    </div>
+    <div class="mid">
+        <div>
+            <div class="size"><?= $num($g['width']) ?>" × <?= $num($g['height']) ?>" <span>× <?= (int) $g['quantity'] ?></span></div>
+            <div class="glass"><?= esc($g['glass_label']) ?></div>
+            <?php if ($g['description']): ?><div class="desc"><?= esc($g['description']) ?></div><?php endif ?>
+        </div>
+        <div class="info">
+            <div><b>Mark</b> <?= esc($g['mark'] !== '' && $g['mark'] !== null ? $g['mark'] : '—') ?></div>
+            <div><b>Weight</b> <?= $num(round((int) $g['quantity'] > 0 ? (float) $g['weight_lb'] / (int) $g['quantity'] : (float) $g['weight_lb'], 1)) ?> lb<?= (int) $g['quantity'] > 1 ? ' each' : '' ?></div>
+            <div><b>Line</b> <?= (int) $g['line_no'] ?> of <?= (int) $g['line_count'] ?></div>
+            <div><b>Client</b> <?= esc($cust ?: '—') ?></div>
+            <div><b>Project</b> <?= esc($g['project_name'] ?: '—') ?></div>
+        </div>
+    </div>
+    <div class="bc<?= \App\Libraries\Barcode::type() === 'qr' ? ' is-qr' : '' ?>"><?= \App\Libraries\Barcode::svg($g['uid'], 2, 40) ?><div><?= esc($g['uid']) ?></div></div>
+</div>
+<script>window.onload = function () { window.focus(); window.print(); };</script>
+</body>
+</html>

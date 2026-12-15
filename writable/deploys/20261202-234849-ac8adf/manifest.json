@@ -1,0 +1,22 @@
+{
+    "id": "20261202-234849-ac8adf",
+    "kind": "migrate",
+    "name": "Migrations marked as done",
+    "status": "marked",
+    "uploaded_at": "2026-12-02 23:48:49",
+    "user": "Administrator",
+    "applied_at": "2026-12-02 23:48:49",
+    "applied_by": "Administrator",
+    "files": [],
+    "refused": [],
+    "sql": [],
+    "migrations": true,
+    "migrations_marked": [
+        "2026-10-29-000063_AddSuperRushToClientPrices",
+        "2026-11-03-130000_AddBackOrderToQuoteItems",
+        "2026-12-02-120000_AddBackOrderToRacks"
+    ],
+    "notes": [
+        "Marked as done without running (3): 2026-10-29-000063_AddSuperRushToClientPrices, 2026-11-03-130000_AddBackOrderToQuoteItems, 2026-12-02-120000_AddBackOrderToRacks."
+    ]
+}

@@ -1,0 +1,298 @@
+<?php
+use App\Models\OrderModel;
+use App\Models\QuoteItemModel;
+
+$num  = static fn ($v) => rtrim(rtrim(number_format((float) $v, 3, '.', ''), '0'), '.');
+$date = static fn ($d) => $d ? date('M j, Y g:i a', strtotime($d)) : '—';
+$prod = $mode === 'production';
+?>
+<?= $this->extend('layouts/dashboard') ?>
+
+<?= $this->section('content') ?>
+<?php ob_start() ?>
+<div class="gt-proc-row">
+<form method="get" action="<?= site_url('factory-point') ?>" class="gt-card gt-proc-search" autocomplete="off">
+    <div class="gt-fp-modes" role="tablist" aria-label="Mode">
+        <?php foreach (['production' => ['Production', 'bi-gear-wide-connected', 'Scan a glass code', 'Scan the glass label (GL-000123) or type its code.'], 'delivery' => ['Delivery', 'bi-truck', 'Scan the rack you are loading', 'Scan the rack label (RACK-01): its glass is marked as delivered.'], 'racks' => ['Racks', 'bi-bookshelf', 'Scan a rack', 'Scan the rack label (RACK-01) or type its number.']] as $m => [$label, $icon, $title, $hint]): ?>
+            <label class="gt-fp-mode<?= $mode === $m ? ' active' : '' ?>" data-title="<?= esc($title, 'attr') ?>" data-hint="<?= esc($hint, 'attr') ?>"><input type="radio" name="mode" value="<?= $m ?>" <?= $mode === $m ? 'checked' : '' ?>><i class="bi <?= $icon ?> me-1"></i><?= $label ?></label>
+        <?php endforeach ?>
+    </div>
+    <label class="form-label" for="q" id="fpTitle"><?= $prod ? 'Scan a glass code' : ($mode === 'racks' ? 'Scan a rack' : 'Scan the rack you are loading') ?></label>
+    <div class="input-group input-group-lg">
+        <span class="input-group-text"><i class="bi bi-upc-scan"></i></span>
+        <input class="form-control text-uppercase" id="q" name="q" value="" spellcheck="false" autofocus>
+        <?php if ($q !== ''): ?><a href="<?= site_url('factory-point?mode=' . $mode) ?>" class="btn btn-light" title="Clear"><i class="bi bi-x-lg"></i></a><?php endif ?>
+        <button class="btn btn-gt"><i class="bi bi-search me-1"></i>Search</button>
+    </div>
+    <div class="form-text" id="fpHint"><?= $prod ? 'Scan the glass label (GL-000123) or type its code.' : ($mode === 'racks' ? 'Scan the rack label (RACK-01) or type its number.' : 'Scan the rack label (RACK-01): its glass is marked as delivered.') ?></div>
+    <?php if ($q !== '' && $prod && ! $glass): ?>
+        <div class="gt-fp-miss"><i class="bi bi-exclamation-circle me-1"></i>No glass with code <b><?= esc($q) ?></b>.</div>
+    <?php elseif ($q !== '' && ! $prod && ! $rack): ?>
+        <div class="gt-fp-miss"><i class="bi bi-exclamation-circle me-1"></i>No rack <b><?= esc($q) ?></b>. Add it in Racks.</div>
+    <?php endif ?>
+</form>
+</div>
+<?php $search = ob_get_clean() ?>
+<?php if (! $glass): ?><?= $search ?><?php endif ?>
+
+<?php if ($mode === 'delivery' && $load): ?>
+<div class="gt-card gt-fp-load">
+    <i class="bi bi-truck"></i>
+    <div><b>Last load: <?= esc($load['rack_code']) ?></b> · <?= (int) $load['pieces'] ?> piece<?= (int) $load['pieces'] === 1 ? '' : 's' ?> delivered <?= esc(date('M j, g:i a', strtotime($load['at']))) ?></div>
+    <form method="post" action="<?= site_url('factory-point/undo-load') ?>" class="ms-auto" data-confirm="The <?= (int) $load['pieces'] ?> piece<?= (int) $load['pieces'] === 1 ? '' : 's' ?> of <?= esc($load['rack_code'], 'attr') ?> are no longer delivered." data-confirm-title="Undo last load?" data-confirm-label="Undo">
+        <?= csrf_field() ?><input type="hidden" name="load" value="<?= esc($load['load_id'], 'attr') ?>"><button class="btn btn-link text-danger"><i class="bi bi-arrow-counterclockwise me-1"></i>Undo</button>
+    </form>
+</div>
+<?php endif ?>
+
+<?php if ($mode !== 'production' && $rack): $n = count($rack['pieces']); $who = array_values(array_unique(array_filter(array_column($rack['pieces'], 'client_name')))); $dlv = $mode === 'delivery';
+    $toLoad   = count(array_filter($rack['pieces'], static fn ($r) => ! $r['delivered_at']));
+    $notReady = array_values(array_unique(array_column(array_filter($rack['pieces'], static fn ($r) => ($r['order_status'] ?? '') !== 'ready'), 'order_number'))); ?>
+<!-- Racks: what a rack holds, and empty it for the next order -->
+<section class="gt-card gt-fp-rackcard">
+    <div class="gt-fp-rackhead">
+        <?php if ($rack['photo']): ?><img src="<?= base_url($rack['photo']) ?>" alt=""><?php else: ?><span class="ph"><i class="bi bi-bookshelf"></i></span><?php endif ?>
+        <div>
+            <div class="gt-fp-code"><?= esc($rack['code']) ?> <span class="gt-pill <?= $n ? 'is-in_production' : 'is-ready' ?>"><?= $n ? 'In use' : 'Empty' ?></span></div>
+            <?php if ($rack['name']): ?><div class="text-muted"><?= esc($rack['name']) ?></div><?php endif ?>
+            <div class="mt-1"><?= $n ? '<i class="bi bi-person me-1"></i><b>' . esc(implode(', ', $who) ?: '—') . '</b> · ' . $n . ' piece' . ($n === 1 ? '' : 's') : 'Nothing in this rack. It is ready for another order.' ?></div>
+        </div>
+        <?php if ($n && $dlv && ! $toLoad): ?>
+        <div class="ms-auto gt-fp-loaded"><i class="bi bi-truck me-1"></i>Already loaded · empty it in Racks when it is back</div>
+        <?php elseif ($n && $dlv): ?>
+        <form method="post" action="<?= site_url("factory-point/racks/{$rack['id']}/deliver") ?>" class="ms-auto text-end" id="deliverForm" data-rack="<?= esc($rack['code'], 'attr') ?>" data-confirm="<?= $toLoad ?> piece<?= $toLoad === 1 ? '' : 's' ?> of <?= esc(implode(', ', $who), 'attr') ?> in <?= esc($rack['code'], 'attr') ?> are marked as delivered. The rack keeps them until you empty it in Racks.<?= $notReady ? ' Careful: ' . esc(implode(', ', array_filter($notReady)) ?: 'some pieces', 'attr') . ' is not ready for delivery yet.' : '' ?>" data-confirm-title="Load <?= esc($rack['code'], 'attr') ?> for delivery?" data-confirm-label="Load and deliver">
+            <?= csrf_field() ?><button class="btn btn-gt btn-lg"><i class="bi bi-truck me-1"></i>Load for delivery</button>
+            <div class="form-text"><i class="bi bi-upc-scan me-1"></i>Or scan <?= esc($rack['code']) ?> again to load it.</div>
+        </form>
+        <?php elseif ($n): ?>
+        <form method="post" action="<?= site_url("factory-point/racks/{$rack['id']}/empty") ?>" class="ms-auto" data-confirm="All <?= $n ?> piece<?= $n === 1 ? '' : 's' ?> of <?= esc(implode(', ', $who), 'attr') ?> leave <?= esc($rack['code'], 'attr') ?>, and the rack can take another order." data-confirm-title="Mark <?= esc($rack['code'], 'attr') ?> as empty?" data-confirm-label="Mark as empty">
+            <?= csrf_field() ?><button class="btn btn-gt btn-lg"><i class="bi bi-box-arrow-up me-1"></i>Mark as empty</button>
+        </form>
+        <?php endif ?>
+    </div>
+    <?php if ($n): ?>
+    <div class="table-responsive mt-3">
+        <table class="table gt-dash-table">
+            <thead><tr><th>Glass code</th><th>PO</th><th>Mark</th><th class="text-end">Size (in)</th><th>Glass</th><th>Status</th><th class="text-end">Placed</th></tr></thead>
+            <tbody>
+            <?php foreach ($rack['pieces'] as $r): ?>
+                <tr>
+                    <td class="fw-semibold"><?= esc($r['uid']) ?><?= (int) $r['quantity'] > 1 ? ' <small class="text-muted">' . (int) $r['unit'] . '/' . (int) $r['quantity'] . '</small>' : '' ?></td>
+                    <td><?= esc($r['po_number']) ?><div class="small text-muted"><?= esc($r['order_number'] ?? '') ?></div></td>
+                    <td><?= esc($r['mark'] ?: '—') ?></td>
+                    <td class="text-end text-nowrap"><?= $num($r['width']) ?> × <?= $num($r['height']) ?></td>
+                    <td class="small"><?= esc($r['glass_label']) ?></td>
+                    <td><?php $pst = $r['delivered_at'] ? 'delivered' : ($r['status'] ?: 'ordered'); ?><span class="gt-item-status is-<?= esc($pst, 'attr') ?>"><?= esc(QuoteItemModel::STATUSES[$pst] ?? $pst) ?></span></td>
+                    <td class="text-end small text-muted text-nowrap"><?= $r['placed_at'] ? date('M j, g:i a', strtotime($r['placed_at'])) : '—' ?></td>
+                </tr>
+            <?php endforeach ?>
+            </tbody>
+        </table>
+    </div>
+    <?php endif ?>
+</section>
+<?php endif ?>
+
+<?php if ($mode !== 'production' && $q === ''): $used = array_filter($racks, static fn ($r) => (int) $r['pieces'] > 0); ?>
+<section class="gt-card gt-fp-rackcard">
+    <h2 class="gt-proc-h"><i class="bi bi-bookshelf me-1"></i>Racks in use · <?= count($used) ?>/<?= count($racks) ?></h2>
+    <?php if (! $used): ?><div class="text-muted">All racks are empty.</div><?php endif ?>
+    <div class="gt-fp-rackchips">
+        <?php foreach ($used as $r): ?>
+            <a href="<?= site_url('factory-point?mode=' . $mode . '&q=' . rawurlencode($r['code'])) ?>" class="btn btn-light"><b><?= esc($r['code']) ?></b> · <?= esc($r['client_name']) ?> · <?= (int) $r['pieces'] ?> pcs</a>
+        <?php endforeach ?>
+    </div>
+</section>
+<?php endif ?>
+
+<?php if ($glass):
+    $g       = $glass;
+    $st      = $g['status'] ?: 'ordered';
+    $qty     = (int) $g['quantity'];
+    $done    = count(QuoteItemModel::cutUnits($g));
+    // Only glass in a box already sent to the machine (green box) can be cut or racked.
+    $ready   = ($g['box_status'] ?? '') === 'production';
+    $canCut  = $ready && in_array($st, ['ordered', 'in_production'], true) && $done < $qty;
+    $total   = count($g['pieces']);
+    $cutAll  = count(array_filter($g['pieces'], static fn ($p) => $p['cut']));
+    $inRack  = count($g['racked']);
+    $canRack = $ready && $inRack < $qty;
+    $myKey   = \App\Models\RackModel::clientKey($g); ?>
+<div class="gt-fp-work">
+<div class="gt-fp-left">
+<?= $search ?>
+<section class="gt-card gt-fp-glass">
+    <?php if (! $ready): ?>
+    <div class="alert alert-danger d-flex align-items-center gap-2 mb-3"><i class="bi bi-exclamation-octagon-fill fs-5"></i><div><b>Not ready for production.</b> Check with the manager. <?= $g['box_number'] ? esc($g['box_number']) . ' has not been sent to the machine yet.' : 'This glass is not in a production box yet.' ?></div></div>
+    <?php endif ?>
+    <header class="gt-fp-glass-head">
+        <div>
+            <div class="gt-fp-code"><?= esc($g['uid']) ?> <span class="gt-item-status is-<?= esc($st, 'attr') ?>"><?= esc(QuoteItemModel::STATUSES[$st] ?? $st) ?></span></div>
+            <div class="gt-fp-glass-type"><?= esc($g['glass_label']) ?></div>
+            <?php if ($g['description']): ?><div class="gt-fp-comp"><?= esc($g['description']) ?></div><?php endif ?>
+        </div>
+        <div class="gt-fp-bc"><?= \App\Libraries\Barcode::svg($g['uid'], 1.6, 52) ?></div>
+    </header>
+
+    <div class="gt-fp-size">
+        <div><span>Width</span><b><?= $num($g['width']) ?>"</b></div>
+        <div class="x">×</div>
+        <div><span>Height</span><b><?= $num($g['height']) ?>"</b></div>
+        <div><span>Quantity</span><b><?= (int) $g['quantity'] ?></b></div>
+        <div><span>Mark</span><b><?= esc($g['mark'] !== '' && $g['mark'] !== null ? $g['mark'] : '—') ?></b></div>
+    </div>
+
+    <div class="gt-fp-cols">
+        <dl>
+            <dt>Thickness</dt><dd><?= esc($g['thickness'] ?: '—') ?></dd>
+            <dt>Laminate</dt><dd><?= esc($g['laminate'] ?: '—') ?></dd>
+            <dt>Glass type</dt><dd><?= esc($g['glass_type'] ?: '—') ?></dd>
+            <dt>Interior / Exterior</dt><dd><?= esc(($g['interior_glass'] ?: '—') . ' / ' . ($g['exterior_tint'] ?: '—')) ?></dd>
+            <dt>Area</dt><dd><?= $num($g['area_sqft']) ?> sq ft</dd>
+            <dt>Weight</dt><dd><?= $num($g['weight_lb']) ?> lb</dd>
+        </dl>
+        <dl>
+            <dt>PO</dt><dd><b><?= esc($g['po_number']) ?></b> · line <?= (int) $g['line_no'] ?> of <?= (int) $g['line_count'] ?></dd>
+            <dt>Order</dt><dd><?= $g['order_number'] ? esc($g['order_number']) . ' · ' . esc(OrderModel::STATUSES[$g['order_status']] ?? $g['order_status']) : '—' ?></dd>
+            <dt>Ordered</dt><dd><?= $date($g['ordered_at']) ?></dd>
+            <dt>Rack</dt><dd><?php if ($g['racked']): $byRack = array_count_values($g['racked']); ?><?= implode(', ', array_map(static fn ($c, $n) => esc($c) . ($n > 1 ? " ({$n})" : ''), array_keys($byRack), $byRack)) ?> · <?= $inRack ?>/<?= $qty ?><?php else: ?>Not in a rack<?php endif ?></dd>
+            <dt>Box</dt><dd><?= $g['box_number'] ? esc($g['box_number']) . ' · ' . ($g['box_status'] === 'production' ? 'In production since ' . $date($g['produced_at']) : ucfirst((string) $g['box_status'])) : 'Not in a box yet' ?></dd>
+        </dl>
+        <dl>
+            <dt>Customer</dt><dd><?= esc($g['cust']['name'] ?: '—') ?><?= $g['cust']['company'] !== '' ? ' · ' . esc($g['cust']['company']) : '' ?></dd>
+            <dt>Phone</dt><dd><?= esc($g['cust']['phone'] ?: '—') ?></dd>
+            <dt>Project</dt><dd><?= esc($g['project_name'] ?: '—') ?></dd>
+            <dt>Job address</dt><dd><?= esc($g['job_address'] ?: '—') ?></dd>
+        </dl>
+    </div>
+
+    <div class="gt-fp-actions">
+        <form method="post" action="<?= site_url("factory-point/glass/{$g['id']}/cut") ?>">
+            <?= csrf_field() ?>
+            <button class="btn btn-gt btn-lg" <?= $canCut ? '' : 'disabled' ?>><i class="bi bi-scissors me-1"></i><?= $canCut ? 'Mark as cut' : ($ready ? 'All cut' : 'Not ready') ?> <span class="gt-fp-count"><?= $done ?>/<?= $qty ?></span></button>
+        </form>
+        <a href="<?= site_url("factory-point/glass/{$g['id']}/label") ?>" target="_blank" class="btn btn-light btn-lg"><i class="bi bi-tag me-1"></i>Print label</a>
+        <?php if ($done > 0 && in_array($st, ['ordered', 'in_production', 'cut', 'ready'], true)): ?>
+        <form method="post" action="<?= site_url("factory-point/glass/{$g['id']}/uncut") ?>" class="ms-auto" data-confirm="Piece <?= $done ?> of <?= esc($g['uid'], 'attr') ?> goes back to not cut." data-confirm-title="Undo last cut?" data-confirm-label="Undo">
+            <?= csrf_field() ?><button class="btn btn-link text-danger"><i class="bi bi-arrow-counterclockwise me-1"></i>Undo last cut</button>
+        </form>
+        <?php endif ?>
+    </div>
+
+    <form method="post" action="<?= site_url("factory-point/glass/{$g['id']}/rack") ?>" class="gt-fp-rack" id="rackForm" autocomplete="off">
+        <?= csrf_field() ?>
+        <label class="form-label" for="rackCode"><i class="bi bi-bookshelf me-1"></i>Put in rack</label>
+        <div class="input-group input-group-lg">
+            <input class="form-control text-uppercase" id="rackCode" name="rack" list="rackList" placeholder="Scan or pick a rack" spellcheck="false" <?= $canRack ? '' : 'disabled' ?>>
+            <button class="btn btn-gt" <?= $canRack ? '' : 'disabled' ?>><i class="bi bi-box-arrow-in-down me-1"></i><?= $inRack >= $qty ? 'All in rack' : ($ready ? 'Put in rack' : 'Not ready') ?> <span class="gt-fp-count"><?= $inRack ?>/<?= $qty ?></span></button>
+        </div>
+        <datalist id="rackList">
+            <?php foreach ($racks as $r): $busy = (int) $r['pieces'] > 0; ?>
+                <option value="<?= esc($r['code'], 'attr') ?>" label="<?= $busy ? esc($r['client_name'], 'attr') . ' · ' . (int) $r['pieces'] . ' pcs' : 'Empty' ?>"></option>
+            <?php endforeach ?>
+        </datalist>
+        <div class="gt-fp-rack-hint">
+            <span>A rack only holds glass of one customer.</span>
+            <?php if ($inRack > 0): ?>
+            <button form="unrackForm" class="btn btn-link btn-sm text-danger p-0"><i class="bi bi-arrow-counterclockwise me-1"></i>Take last piece out</button>
+            <?php endif ?>
+        </div>
+    </form>
+    <form id="unrackForm" method="post" action="<?= site_url("factory-point/glass/{$g['id']}/unrack") ?>" data-confirm="The last piece of <?= esc($g['uid'], 'attr') ?> leaves its rack." data-confirm-title="Take out of rack?" data-confirm-label="Take out"><?= csrf_field() ?></form>
+</section>
+</div>
+
+<!-- Every piece of this PO, one row per unit: green = cut, red = still to cut -->
+<aside class="gt-card gt-fp-list">
+    <div class="gt-fp-list-head">
+        <div>
+            <h2 class="gt-proc-h mb-0"><i class="bi bi-list-check me-1"></i>Pieces of <?= esc($g['po_number']) ?></h2>
+            <div class="gt-fp-list-sub"><?= $total ?> piece<?= $total === 1 ? '' : 's' ?> in <?= (int) $g['line_count'] ?> line<?= (int) $g['line_count'] === 1 ? '' : 's' ?></div>
+        </div>
+        <div class="gt-fp-tally">
+            <span class="ok"><b><?= $cutAll ?></b> cut</span>
+            <span class="no"><b><?= $total - $cutAll ?></b> pending</span>
+        </div>
+    </div>
+    <div class="gt-fp-bar"><i style="width: <?= $total ? round(100 * $cutAll / $total, 1) : 0 ?>%"></i></div>
+    <ol class="gt-fp-pieces">
+        <?php foreach ($g['pieces'] as $i => $p): ?>
+            <li class="<?= $p['cut'] ? 'is-cut' : 'is-pending' ?><?= $p['current'] ? ' is-current' : '' ?>">
+                <span class="n"><?= $i + 1 ?></span>
+                <div class="d">
+                    <div class="t"><b><?= $num($p['width']) ?>" × <?= $num($p['height']) ?>"</b> · <?= esc($p['label']) ?></div>
+                    <div class="s"><?= esc($p['uid']) ?> · line <?= $p['line'] ?> · <?= $p['unit'] ?> of <?= $p['qty'] ?><?= $p['mark'] ? ' · mark ' . esc($p['mark']) : '' ?><?= $p['description'] ? ' · ' . esc($p['description']) : '' ?></div>
+                </div>
+                <?php if ($p['rack']): ?><span class="rk" title="In rack"><i class="bi bi-bookshelf"></i><?= esc($p['rack']) ?></span><?php endif ?>
+                <span class="st"><i class="bi <?= $p['cut'] ? 'bi-check-circle-fill' : 'bi-circle' ?>"></i><?= $p['cut'] ? 'Cut' : 'Pending' ?></span>
+                <?php if ($p['rack'] || ($p['cut'] && in_array($p['status'], ['ordered', 'in_production', 'cut', 'ready'], true))): ?>
+                <span class="acts">
+                    <?php if ($p['rack']): ?>
+                    <form method="post" action="<?= site_url("factory-point/glass/{$p['id']}/unrack") ?>" data-confirm="Piece <?= $p['unit'] ?> of <?= esc($p['uid'], 'attr') ?> leaves <?= esc($p['rack'], 'attr') ?>." data-confirm-title="Remove from rack?" data-confirm-label="Remove">
+                        <?= csrf_field() ?><input type="hidden" name="unit" value="<?= $p['unit'] ?>"><input type="hidden" name="back" value="<?= esc($g['uid'], 'attr') ?>">
+                        <button class="btn btn-sm gt-fp-act" title="Remove from rack"><i class="bi bi-box-arrow-up"></i><span>Unrack</span></button>
+                    </form>
+                    <?php endif ?>
+                    <?php if ($p['cut'] && in_array($p['status'], ['ordered', 'in_production', 'cut', 'ready'], true)): ?>
+                    <form method="post" action="<?= site_url("factory-point/glass/{$p['id']}/uncut") ?>" data-confirm="Piece <?= $p['unit'] ?> of <?= esc($p['uid'], 'attr') ?> goes back to Pending." data-confirm-title="Unmark cut?" data-confirm-label="Unmark">
+                        <?= csrf_field() ?><input type="hidden" name="unit" value="<?= $p['unit'] ?>"><input type="hidden" name="back" value="<?= esc($g['uid'], 'attr') ?>">
+                        <button class="btn btn-sm gt-fp-act" title="Unmark cut"><i class="bi bi-arrow-counterclockwise"></i><span>Uncut</span></button>
+                    </form>
+                    <?php endif ?>
+                </span>
+                <?php endif ?>
+            </li>
+        <?php endforeach ?>
+    </ol>
+</aside>
+</div>
+<?php endif ?>
+<?= $this->endSection() ?>
+
+<?= $this->section('scripts') ?>
+<script>
+// The search box is left empty with the cursor in it, ready for the next scan.
+(function () { var i = document.getElementById('q'); i.value = ''; i.focus(); })();
+
+<?php if ($glass): ?>
+// Put in rack: a rack only holds glass of one customer; warn before sending when it already has another's.
+(function () {
+    var racks = <?= json_encode(array_column(array_map(static fn ($r) => ['code' => $r['code'], 'key' => (int) $r['pieces'] ? $r['client_key'] : null, 'name' => $r['client_name']], $racks), null, 'code')) ?>;
+    var mine = <?= json_encode($myKey) ?>, form = document.getElementById('rackForm'), input = document.getElementById('rackCode');
+    function alertRack(text) { GTConfirm.ask({ title: 'Rack not allowed', text: text, confirmLabel: 'OK', danger: true, icon: 'bi-exclamation-octagon', hideCancel: true }); }
+    form.addEventListener('submit', function (e) {
+        var code = input.value.trim().toUpperCase(), r = racks[code];
+        if (!code) { e.preventDefault(); input.focus(); return; }
+        if (!r) { e.preventDefault(); alertRack('Rack ' + code + ' does not exist. Add it in Racks.'); return; }
+        if (r.key && r.key !== mine) { e.preventDefault(); alertRack(code + ' has glass of ' + r.name + '. A rack can only hold glass of one customer: pick an empty rack or one of this customer.'); }
+    });
+    <?php if (! $ready): ?>window.addEventListener('load', function () { GTConfirm.ask({ title: 'Not ready for production', text: <?= json_encode($g['uid'] . ' is not in a box sent to production. Check with the manager.') ?>, confirmLabel: 'OK', danger: true, icon: 'bi-exclamation-octagon', hideCancel: true }); });<?php endif ?>
+    <?php if ($msg = session('rack_alert')): ?>window.addEventListener('load', function () { alertRack(<?= json_encode($msg) ?>); });<?php endif ?>
+})();
+<?php endif ?>
+
+// Delivery: scanning the same rack a second time loads it (the second scan is the confirmation).
+(function () {
+    var dlv = document.getElementById('deliverForm'), search = document.getElementById('q');
+    if (!dlv) return;
+    search.form.addEventListener('submit', function (e) {
+        if (search.value.trim().toUpperCase() === dlv.dataset.rack) {
+            e.preventDefault();
+            dlv.querySelector('button').disabled = true;
+            dlv.submit();   // submit() skips the confirm dialog
+        }
+    });
+})();
+
+// Production (glass code) / Delivery (PO): switching mode changes the label and keeps the cursor in the box.
+document.querySelectorAll('.gt-fp-mode input').forEach(function (r) {
+    r.addEventListener('change', function () {
+        document.querySelectorAll('.gt-fp-mode').forEach(function (l) { l.classList.toggle('active', l.contains(r) && r.checked); });
+        var l = r.closest('.gt-fp-mode');
+        document.getElementById('fpTitle').textContent = l.dataset.title;
+        document.getElementById('fpHint').textContent = l.dataset.hint;
+        document.getElementById('q').focus();
+    });
+});
+</script>
+<?= $this->endSection() ?>

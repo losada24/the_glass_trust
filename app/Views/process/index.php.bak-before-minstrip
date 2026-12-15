@@ -1,0 +1,407 @@
+<?php
+use App\Models\OrderModel;
+
+$date = static fn ($d) => $d ? date('M j, Y', strtotime($d)) : '—';
+?>
+<?= $this->extend('layouts/dashboard') ?>
+
+<?= $this->section('content') ?>
+<?php
+// The order found by its exact PO, shown next to the search box.
+$hit = $exact ? $results[0] : null;
+if ($hit) {
+    $pieces  = array_sum(array_map(static fn ($i) => (int) $i['quantity'], $hit['items']));
+    $pending = count(array_filter($hit['items'], static fn ($i) => ($i['status'] ?: 'ordered') === 'ordered' && empty($i['box_id'])));
+}
+?>
+<div class="gt-proc-work">
+<div class="gt-proc-left">
+<div class="gt-proc-row">
+<form method="get" action="<?= site_url('process-orders') ?>" class="gt-card gt-proc-search" autocomplete="off">
+    <label class="form-label" for="po">Find an order by PO</label>
+    <div class="input-group input-group-lg">
+        <span class="input-group-text"><i class="bi bi-upc-scan"></i></span>
+        <input class="form-control text-uppercase" id="po" name="po" value="" spellcheck="false" autofocus>
+        <?php if ($q !== ''): ?><a href="<?= site_url('process-orders') ?>" class="btn btn-light" title="Clear"><i class="bi bi-x-lg"></i></a><?php endif ?>
+        <button class="btn btn-gt"><i class="bi bi-search me-1"></i>Search</button>
+    </div>
+    <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap mt-2">
+        <div class="form-text m-0">A barcode scanner types the PO and presses Enter for you.</div>
+        <a href="<?= site_url('process-orders/organize') ?>" target="_blank" class="btn btn-light btn-sm" title="Print a plan of the pending glass laid out on Glass Sheets, oldest orders first"><i class="bi bi-grid-1x2 me-1"></i>Organize production</a>
+        <button type="button" class="btn btn-light btn-sm" data-bs-toggle="modal" data-bs-target="#replaceModal" title="Make a glass again (broken, wrong size…): it goes into a box of the same glass"><i class="bi bi-arrow-repeat me-1"></i>Replacement glass</button>
+    </div>
+</form>
+
+<?php if ($hit): ?>
+    <aside class="gt-card gt-proc-hit">
+        <div class="gt-proc-hit-head">
+            <div>
+                <div class="gt-proc-num"><?= esc($hit['order_number']) ?> <?= OrderModel::badge((string) $hit['status'], 'ms-1') ?></div>
+                <div class="gt-proc-po">PO <b><?= esc($hit['po_number']) ?></b> · <?= $date($hit['created_at']) ?></div>
+            </div>
+        </div>
+        <dl class="gt-proc-hit-info">
+            <dt>Customer</dt><dd><?= esc($hit['cust']['name']) ?><?= $hit['cust']['company'] !== '' ? ' · ' . esc($hit['cust']['company']) : '' ?></dd>
+            <dt>Project</dt><dd><?= esc($hit['project_name'] ?: '—') ?></dd>
+            <dt>Pieces</dt><dd><?= (int) $pieces ?> in <?= count($hit['items']) ?> line<?= count($hit['items']) === 1 ? '' : 's' ?></dd>
+            <dt>To produce</dt><dd><?= $pending ? $pending . ' line' . ($pending === 1 ? '' : 's') . ' not in a box yet' : 'All lines are already in a box' ?></dd>
+        </dl>
+        <form method="post" action="<?= site_url("process-orders/{$hit['id']}/production") ?>">
+            <?= csrf_field() ?>
+            <button class="btn btn-gt w-100" <?= $pending ? '' : 'disabled' ?>><i class="bi bi-gear-wide-connected me-1"></i>Add to production</button>
+        </form>
+    </aside>
+<?php endif ?>
+</div>
+
+<?php if ($q !== '' && ! $results): ?>
+    <div class="gt-card gt-proc-empty"><i class="bi bi-search"></i>No order found with PO <b><?= esc($q) ?></b>.</div>
+<?php elseif ($q !== '' && ! $exact): ?>
+    <h2 class="gt-proc-h"><?= count($results) ?> order<?= count($results) === 1 ? '' : 's' ?> with “<?= esc($q) ?>” in the PO. Pick one:</h2>
+<?php endif ?>
+
+<?php if (! $exact && $results): ?>
+    <div class="gt-proc-matches">
+        <?php foreach ($results as $o): ?>
+            <a href="<?= site_url('process-orders') ?>?po=<?= rawurlencode($o['po_number']) ?>" class="btn btn-light"><b><?= esc($o['po_number']) ?></b> · <?= esc($o['order_number']) ?> · <?= esc($o['cust']['name']) ?></a>
+        <?php endforeach ?>
+    </div>
+<?php endif ?>
+
+<!-- Production boxes: same glass from every order, cut together. Green = in production (file downloaded). -->
+<section class="gt-boxes">
+    <h2 class="gt-proc-h"><i class="bi bi-boxes me-1"></i>Production boxes</h2>
+    <?php if (! $boxes): ?>
+        <div class="gt-card gt-proc-empty"><i class="bi bi-inbox"></i>No open boxes. Use “Add to production” on an order to fill them.</div>
+    <?php endif ?>
+    <div class="gt-box-grid">
+    <?php
+    // Boxes not in production, by glass: two of the same glass can be merged into one.
+    $mergeable = [];
+    foreach ($boxes as $x) {
+        if ($x['status'] !== 'production') {
+            $mergeable[(int) $x['glass_id']][] = $x;
+        }
+    }
+    foreach ($boxes as $b):
+        $pcs = array_sum(array_map(static fn ($l) => (int) $l['quantity'], $b['lines']));
+        $pos = array_unique(array_column($b['lines'], 'po_number')); ?>
+        <?php $prod = $b['status'] === 'production'; ?>
+        <article class="gt-card gt-box<?= $prod ? ' gt-box-prod' : '' ?>" data-box="<?= esc($b['box_number'], 'attr') ?>" data-glass="<?= esc($b['glass_label'], 'attr') ?>" data-po="<?= esc(implode(', ', $pos), 'attr') ?>" data-thickness="<?= esc($b['thickness'], 'attr') ?>" data-glass-desc="<?= esc($b['glass_desc'], 'attr') ?>"
+                 data-sheets="<?= esc(json_encode(array_map(static fn ($s) => [(int) $s['id'], (float) $s['width'], (float) $s['height'], (int) $s['quantity'], (string) $s['supplier']], $b['sheets'])), 'attr') ?>"
+                 data-remnants="<?= esc(json_encode(array_map(static fn ($r) => ['id' => (int) $r['id'], 'code' => $r['code'], 'w' => (float) $r['use_w'], 'h' => (float) $r['use_h'], 'qty' => (int) $r['quantity'], 'fits' => (int) $r['fits'], 'total' => (int) $r['total'], 'where' => (string) ($r['location'] ?? '')], $b['remnants'])), 'attr') ?>"
+                 data-lines="<?= esc(json_encode(array_map(static fn ($l) => [(float) $l['width'], (float) $l['height'], (int) $l['quantity'], (string) $l['uid'], (string) ($l['po_number'] ?? '') . ($l['replaces_item_id'] ? ' · ' . \App\Models\QuoteItemModel::replacementNote($l) : '')],
+                     // Glass already cut is not sent to the optimizer again.
+                     array_values(array_filter($b['lines'], static fn ($l) => ! in_array($l['status'], ['cut', 'packaged', 'ready', 'delivered'], true))))), 'attr') ?>">
+            <header>
+                <div>
+                    <div class="gt-box-num"><?= esc($b['box_number']) ?></div>
+                    <div class="gt-box-glass"><?= esc($b['glass_label']) ?></div>
+                </div>
+                <div class="gt-box-count"><b><?= (int) $pcs ?></b> pc<?= $pcs === 1 ? '' : 's' ?><span><?= count($pos) ?> order<?= count($pos) === 1 ? '' : 's' ?></span></div>
+            </header>
+            <pre class="gt-box-dat"><?= esc(\App\Models\ProductionBoxModel::datFile($b['lines'])) ?></pre>
+            <div class="gt-box-pos">PO: <?= esc(implode(', ', $pos)) ?></div>
+            <?php foreach (array_filter($b['lines'], static fn ($l) => $l['replaces_item_id']) as $rl): ?>
+            <div class="gt-box-repl"><i class="bi bi-arrow-repeat me-1"></i><b><?= esc($rl['uid']) ?></b> · <?= esc(\App\Models\QuoteItemModel::replacementNote($rl)) ?> · <?= (int) $rl['quantity'] ?> pc<?= (int) $rl['quantity'] === 1 ? '' : 's' ?><?= $rl['replace_reason'] ? ' · ' . esc($rl['replace_reason']) : '' ?></div>
+            <?php endforeach ?>
+            <?php if ($b['remnants'] && ! $prod): $best = $b['remnants'][0]; $trim = static fn ($n) => rtrim(rtrim(number_format((float) $n, 3, '.', ''), '0'), '.'); ?>
+            <div class="gt-box-rem"><i class="bi bi-bounding-box me-1"></i>Use remnant <b><?= esc($best['code']) ?></b> · <?= $trim($best['use_w']) ?>" × <?= $trim($best['use_h']) ?>" · <?= (int) $best['fits'] >= (int) $best['total'] ? 'all ' . (int) $best['total'] . ' pcs fit' : 'fits ' . (int) $best['fits'] . ' of ' . (int) $best['total'] . ' pcs' ?><?= $best['location'] ? ' · ' . esc($best['location']) : '' ?><?php if (count($b['remnants']) > 1): ?> <span>+<?= count($b['remnants']) - 1 ?> more</span><?php endif ?></div>
+            <?php endif ?>
+            <?php if ($b['status'] === 'closed'): ?><div class="gt-box-prodtag gt-box-closedtag"><i class="bi bi-box-seam me-1"></i>Closed · its pieces are not in production yet, export it to the machine</div><?php endif ?>
+            <?php if ($prod): ?><div class="gt-box-prodtag"><i class="bi bi-gear-wide-connected me-1"></i>In production since <?= esc(date('M j, g:i a', strtotime($b['produced_at']))) ?> · new pieces of this glass go into a new box</div><?php endif ?>
+            <div class="gt-box-sent"<?= $b['sent_at'] ? '' : ' hidden' ?>><i class="bi bi-check2-circle me-1"></i>Sent to optimizer <span><?= $b['sent_at'] ? esc(date('M j, g:i a', strtotime($b['sent_at']))) : '' ?></span></div>
+            <div class="gt-box-actions">
+                <form method="post" class="gt-send-opt" action="<?= site_url("process-orders/boxes/{$b['id']}/optimizer") ?>">
+                    <?= csrf_field() ?><button class="btn btn-gt btn-sm" <?= $prod ? 'disabled title="In production: use Back from production to optimize it again"' : '' ?>><i class="bi bi-send me-1"></i>Send to optimizer</button>
+                </form>
+                <a href="<?= site_url("process-orders/boxes/{$b['id']}/print") ?>" target="_blank" class="btn btn-light btn-sm"><i class="bi bi-printer me-1"></i>Print</a>
+                <a href="<?= site_url("process-orders/boxes/{$b['id']}/dat") ?>" class="btn btn-light btn-sm"><i class="bi bi-download me-1"></i>.dat</a>
+                <?php if ($prod): ?>
+                <a href="<?= site_url("process-orders/boxes/{$b['id']}/sheets") ?>" target="_blank" class="btn btn-success btn-sm"><i class="bi bi-printer me-1"></i>Print sheets</a>
+                <button type="button" class="btn btn-outline-danger btn-sm" data-box-code="<?= site_url("process-orders/boxes/{$b['id']}/unproduce") ?>" data-title="Take <?= esc($b['box_number'], 'attr') ?> back from production?" data-text="Its glasses go back to Ordered and the box takes new pieces again." data-label="Back from production"><i class="bi bi-arrow-counterclockwise me-1"></i>Back from production</button>
+                <?php endif ?>
+                <?php if ($prod): ?>
+                <button type="button" class="btn btn-light btn-sm" data-box-code="<?= site_url("process-orders/boxes/{$b['id']}/close") ?>" data-title="Close <?= esc($b['box_number'], 'attr') ?>?" data-text="New pieces of this glass will go into a new box." data-label="Close box"><i class="bi bi-box-seam me-1"></i>Close box</button>
+                <?php elseif ($b['status'] !== 'closed'): ?>
+                <form method="post" action="<?= site_url("process-orders/boxes/{$b['id']}/close") ?>" data-confirm="New pieces of this glass will go into a new box." data-confirm-title="Close <?= esc($b['box_number'], 'attr') ?>?" data-confirm-label="Close box">
+                    <?= csrf_field() ?><button class="btn btn-light btn-sm"><i class="bi bi-box-seam me-1"></i>Close box</button>
+                </form>
+                <?php endif ?>
+                <?php if (! $prod): foreach ($mergeable[(int) $b['glass_id']] ?? [] as $into): if ((int) $into['id'] === (int) $b['id']) { continue; } ?>
+                <form method="post" action="<?= site_url("process-orders/boxes/{$b['id']}/merge") ?>" data-confirm="Its glasses move into <?= esc($into['box_number'], 'attr') ?> and <?= esc($b['box_number'], 'attr') ?> is removed. Send <?= esc($into['box_number'], 'attr') ?> to the optimizer again." data-confirm-title="Merge <?= esc($b['box_number'], 'attr') ?> into <?= esc($into['box_number'], 'attr') ?>?" data-confirm-label="Merge">
+                    <?= csrf_field() ?><input type="hidden" name="into" value="<?= (int) $into['id'] ?>"><button class="btn btn-light btn-sm"><i class="bi bi-intersect me-1"></i>Merge into <?= esc($into['box_number']) ?></button>
+                </form>
+                <?php endforeach; endif ?>
+                <?php if (! $prod): ?>
+                <form method="post" action="<?= site_url("process-orders/boxes/{$b['id']}/delete") ?>" data-confirm="Its glasses stay Ordered and can go into a box again." data-confirm-title="Delete <?= esc($b['box_number'], 'attr') ?>?" data-confirm-label="Delete box">
+                    <?= csrf_field() ?><button class="btn btn-outline-danger btn-sm"><i class="bi bi-trash me-1"></i>Delete box</button>
+                </form>
+                <?php endif ?>
+            </div>
+        </article>
+    <?php endforeach ?>
+    </div>
+</section>
+</div>
+
+<!-- Optimizer (V40 workbench): "Send to optimizer" loads the box here -->
+<section class="gt-card gt-optimizer">
+    <div class="gt-optimizer-head">
+        <h2 class="gt-proc-h mb-0"><i class="bi bi-grid-1x2 me-1"></i>Optimizer <span id="optLoaded" class="gt-opt-loaded"></span></h2>
+        <a href="<?= base_url('optimizer/v40.html') ?>?v=<?= filemtime(FCPATH . 'optimizer/v40.html') ?>" target="_blank" class="btn btn-light btn-sm"><i class="bi bi-box-arrow-up-right me-1"></i>Open full screen</a>
+    </div>
+    <div class="gt-opt-rem" id="optRem" hidden></div>
+    <iframe id="optFrame" src="<?= base_url('optimizer/v40.html') ?>?embed=1&v=<?= filemtime(FCPATH . 'optimizer/v40.html') ?>" title="Optimizer"></iframe>
+</section>
+</div>
+<!-- A box in production (green) asks for the admin code from Settings to close it or take it back (verified on the server). -->
+<div class="modal fade gt-form-modal" id="boxCodeModal" tabindex="-1" aria-hidden="true" data-open="<?= esc((string) session('box_code_action'), 'attr') ?>">
+    <div class="modal-dialog modal-dialog-centered">
+        <form class="modal-content" method="post" id="boxCodeForm" action="" autocomplete="off">
+            <?= csrf_field() ?>
+            <div class="modal-header">
+                <h5 class="modal-title" id="boxCodeTitle">Admin code</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <p class="text-muted small" id="boxCodeText"></p>
+                <?php if ($codeError = session('box_code_error')): ?>
+                    <div class="alert alert-danger py-2"><?= esc($codeError) ?></div>
+                <?php endif ?>
+                <label class="form-label" for="box_code">Admin code</label>
+                <div class="input-group">
+                    <span class="input-group-text"><i class="bi bi-shield-lock"></i></span>
+                    <input type="password" class="form-control" id="box_code" name="admin_code" maxlength="60" required autocomplete="off">
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
+                <button class="btn btn-gt" id="boxCodeOk">Confirm</button>
+            </div>
+        </form>
+    </div>
+</div>
+<!-- Replacement glass: find the order by PO, pick the glass and how many to make again, and the box it goes into. -->
+<div class="modal fade gt-form-modal" id="replaceModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-lg modal-dialog-scrollable">
+        <form class="modal-content" method="post" action="<?= site_url('process-orders/replace') ?>" id="replaceForm" autocomplete="off" data-find="<?= site_url('process-orders/replace') ?>">
+            <?= csrf_field() ?>
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="bi bi-arrow-repeat me-1"></i>Replacement glass</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <label class="form-label" for="replPo">PO of the original order</label>
+                <div class="input-group">
+                    <span class="input-group-text"><i class="bi bi-upc-scan"></i></span>
+                    <input class="form-control text-uppercase" id="replPo" value="<?= esc($hit['po_number'] ?? '') ?>" spellcheck="false" placeholder="PO-0001">
+                    <button type="button" class="btn btn-gt" id="replFind"><i class="bi bi-search me-1"></i>Find</button>
+                </div>
+                <div class="alert alert-danger py-2 mt-3 mb-0" id="replError" hidden></div>
+                <div id="replOrder" class="gt-repl-order" hidden></div>
+                <div id="replLines" class="gt-repl-lines"></div>
+                <div id="replStep" hidden>
+                    <div class="row g-3 mt-1">
+                        <div class="col-md-4">
+                            <label class="form-label" for="replQty">Pieces to repeat</label>
+                            <div class="input-group">
+                                <input type="number" class="form-control" id="replQty" name="qty" min="1" value="1" required>
+                                <span class="input-group-text" id="replOf">of 1</span>
+                            </div>
+                        </div>
+                        <div class="col-md-8">
+                            <label class="form-label" for="replBox">Production box</label>
+                            <select class="form-select" id="replBox" name="box"></select>
+                            <div class="form-text" id="replBoxHint"></div>
+                        </div>
+                        <div class="col-12">
+                            <label class="form-label" for="replReason">Reason <span class="text-muted fw-normal">(optional)</span></label>
+                            <input class="form-control" id="replReason" name="reason" maxlength="255" placeholder="Broken at installation, wrong size…">
+                        </div>
+                    </div>
+                </div>
+                <input type="hidden" name="item_id" id="replItem">
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
+                <button class="btn btn-gt" id="replOk" disabled><i class="bi bi-plus-lg me-1"></i>Add replacement</button>
+            </div>
+        </form>
+    </div>
+</div>
+<?= $this->endSection() ?>
+
+<?= $this->section('scripts') ?>
+<script>
+// Replacement glass: look the order up, pick a line, choose how many and the box.
+(function () {
+    var f = document.getElementById('replaceForm'), $ = function (id) { return document.getElementById(id); };
+    var data = null;
+    function esc(t) { var d = document.createElement('div'); d.textContent = t == null ? '' : String(t); return d.innerHTML; }
+    function num(n) { return String(+(+n).toFixed(3)); }
+    function fail(m) { $('replError').textContent = m; $('replError').hidden = !m; }
+    function reset() { data = null; $('replOrder').hidden = true; $('replLines').innerHTML = ''; $('replStep').hidden = true; $('replOk').disabled = true; $('replItem').value = ''; fail(''); }
+    function find() {
+        var po = $('replPo').value.trim();
+        reset();
+        if (!po) { fail('Type or scan the PO.'); return; }
+        $('replFind').disabled = true;
+        fetch(f.dataset.find + '?po=' + encodeURIComponent(po), { headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' } })
+            .then(function (r) { return r.json(); })
+            .then(function (j) {
+                if (!j.ok) { fail(j.error || 'Not found.'); return; }
+                data = j;
+                $('replOrder').innerHTML = '<b>' + esc(j.order.po) + '</b> · ' + esc(j.order.number) + ' · ' + esc(j.order.customer) + (j.order.project ? ' · ' + esc(j.order.project) : '') + ' <span class="gt-pill">' + esc(j.order.status) + '</span>';
+                $('replOrder').hidden = false;
+                $('replLines').innerHTML = '<div class="form-label mt-3">Glass to make again</div>' + j.lines.map(function (l) {
+                    return '<label class="gt-repl-line"><input type="radio" name="_line" value="' + l.id + '">'
+                        + '<span class="u">' + esc(l.uid) + (l.mark ? ' <em>' + esc(l.mark) + '</em>' : '') + '</span>'
+                        + '<span class="g">' + esc(l.glass) + (l.note ? '<small class="r"><i class="bi bi-arrow-repeat"></i> ' + esc(l.note) + '</small>' : '') + '</span>'
+                        + '<span class="s">' + num(l.w) + '″ × ' + num(l.h) + '″</span>'
+                        + '<span class="q">' + l.qty + ' pc' + (l.qty === 1 ? '' : 's') + '<small>' + esc(l.status) + '</small></span></label>';
+                }).join('');
+            })
+            .catch(function () { fail('The order could not be loaded. Try again.'); })
+            .then(function () { $('replFind').disabled = false; });
+    }
+    $('replFind').addEventListener('click', find);
+    $('replPo').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); find(); } });
+    $('replLines').addEventListener('change', function (e) {
+        var l = data && data.lines.find(function (x) { return String(x.id) === e.target.value; });
+        if (!l) return;
+        $('replItem').value = l.id;
+        $('replQty').max = l.qty; $('replQty').value = Math.min(+$('replQty').value || 1, l.qty) || 1;
+        $('replOf').textContent = 'of ' + l.qty;
+        var boxes = data.boxes[l.glass_id] || [];
+        $('replBox').innerHTML = boxes.map(function (b) {
+            return '<option value="' + b.id + '">' + esc(b.number) + ' · ' + (b.status === 'open' ? 'Open' : 'Closed') + ' · ' + b.pcs + ' pcs</option>';
+        }).join('') + '<option value="new">Create a new box</option>';
+        $('replBoxHint').textContent = boxes.length ? 'Boxes of this same glass that are not in production.' : 'No box of this glass is free (none, or all in production): a new box will be created.';
+        $('replStep').hidden = false; $('replOk').disabled = false;
+    });
+    document.getElementById('replaceModal').addEventListener('shown.bs.modal', function () { if ($('replPo').value.trim() && !data) find(); else $('replPo').focus(); });
+    f.addEventListener('submit', function (e) { if (!$('replItem').value) { e.preventDefault(); fail('Pick the glass to make again.'); } });
+})();
+</script>
+<script>
+// Green boxes: "Back from production" and "Close box" go through the admin code dialog.
+document.addEventListener('DOMContentLoaded', function () {
+    var m = document.getElementById('boxCodeModal'), f = document.getElementById('boxCodeForm');
+    function open(btn) {
+        f.action = btn.dataset.boxCode;
+        document.getElementById('boxCodeTitle').textContent = btn.dataset.title;
+        document.getElementById('boxCodeText').textContent = btn.dataset.text;
+        document.getElementById('boxCodeOk').textContent = btn.dataset.label;
+        document.getElementById('box_code').value = '';
+        bootstrap.Modal.getOrCreateInstance(m).show();
+    }
+    document.querySelectorAll('[data-box-code]').forEach(function (b) {
+        b.addEventListener('click', function () { m.querySelector('.alert') && m.querySelector('.alert').remove(); open(b); });
+    });
+    m.addEventListener('shown.bs.modal', function () { document.getElementById('box_code').focus(); });
+    var again = m.dataset.open && document.querySelector('[data-box-code="' + m.dataset.open + '"]');
+    if (again) open(again);
+});
+</script>
+<script>
+// The search box is left empty with the cursor in it, ready for the next scan
+// (after a search and after "Add to production"; the order found stays on screen).
+(function () { var i = document.getElementById('po'); i.value = ''; i.focus(); })();
+
+// Send to optimizer: fill the optimizer with the box (width x height x qty x glass code) and run it.
+(function () {
+    var frame = document.getElementById('optFrame'), loaded = document.getElementById('optLoaded');
+    function oops(m) { GTConfirm.ask({ title: 'Send to optimizer', text: m, confirmLabel: 'OK', danger: false, icon: 'bi-exclamation-triangle', hideCancel: true }); }
+    function num(n) { return String(+(+n).toFixed(3)); }
+    function fill(box) {
+        var w = frame.contentWindow, d = frame.contentDocument;
+        if (!d || !d.getElementById('piecesInput')) return false;
+        function set(id, value, ev) { var el = d.getElementById(id); if (!el) return; el.value = value; el.dispatchEvent(new w.Event(ev || 'input', { bubbles: true })); }
+        var tab = d.getElementById('generatorTab'); if (tab && tab.getAttribute('aria-selected') !== 'true') tab.click();
+        // Our measures are in inches.
+        if (d.getElementById('inputUnit').value !== 'in') set('inputUnit', 'in', 'change');
+        // Laminate preset that matches the glass thickness (5/16", 7/16", 9/16").
+        var thick = box.dataset.thickness || '', lam = thick.replace(/["″\s]/g, ''), sel = d.getElementById('laminate');
+        if (lam && sel && sel.querySelector('option[value="' + lam + '"]')) set('laminate', lam, 'change');
+        set('name', box.dataset.box);
+        set('materialCode', thick);
+        set('order', box.dataset.po);
+        // PO of each glass, so the export preview shows only the PO the piece belongs to.
+        w.gtPoByCode = {}; JSON.parse(box.dataset.lines).forEach(function (l) { if (l[4]) w.gtPoByCode[l[3]] = l[4]; });
+        // What the printed sheets say about the sheet: glass, Glass Sheet size, supplier and stock.
+        w.gtSheetInfo = { glass: box.dataset.glass, desc: box.dataset.glassDesc || '', sheets: {} };
+        // Leftovers this size or bigger are saved in Remnants (Settings minimum, as RemnantModel::fromPlans).
+        w.gtCodeType = <?= json_encode(\App\Libraries\Barcode::type()) ?>;   // Settings → Printed codes
+        w.gtRemMin = <?= json_encode(['w' => (float) gt_setting('glass_min_width') ?: 6.0, 'h' => (float) gt_setting('glass_min_height') ?: 6.0]) ?>;
+        JSON.parse(box.dataset.sheets || '[]').forEach(function (s) { w.gtSheetInfo.sheets[s[0]] = { w: s[1], h: s[2], qty: s[3], supplier: s[4] }; });
+        set('piecesInput', JSON.parse(box.dataset.lines).map(function (l) { return num(l[0]) + ' x ' + num(l[1]) + ' x ' + l[2] + ' x ' + l[3]; }).join('\n'));
+        // Glass Sheets of the same glass: picking one puts its size in "Ancho/Alto de plancha".
+        var pick = d.getElementById('sheetPick'), sheets = JSON.parse(box.dataset.sheets || '[]');
+        if (pick) {
+            pick.textContent = '';
+            if (!sheets.length) pick.add(new w.Option('No Glass Sheets for ' + box.dataset.glass + ' (manual size)', ''));
+            sheets.forEach(function (s) {
+                var o = new w.Option(num(s[1]) + ' x ' + num(s[2]) + ' in · ' + s[3] + ' in stock' + (s[4] ? ' · ' + s[4] : ''), String(s[0]));
+                o.dataset.w = s[1]; o.dataset.h = s[2];
+                pick.add(o);
+            });
+        }
+        // Remnants of the same glass that can take pieces of this box: listed in the sheet picker and recommended above.
+        var rems = JSON.parse(box.dataset.remnants || '[]'), remBox = document.getElementById('optRem');
+        remBox.hidden = !rems.length; remBox.textContent = '';
+        if (pick && rems.length) {
+            var grp = d.createElement('optgroup'); grp.label = 'Remnants (same glass)';
+            rems.forEach(function (r, i) {
+                var o = new w.Option((i === 0 ? '★ ' : '') + r.code + ' · ' + num(r.w) + ' x ' + num(r.h) + ' in · fits ' + (r.fits >= r.total ? 'all ' + r.total : r.fits + ' of ' + r.total) + ' pcs' + (r.where ? ' · ' + r.where : ''), 'r' + r.id);
+                o.dataset.w = r.w; o.dataset.h = r.h; grp.appendChild(o);
+                w.gtSheetInfo.sheets['r' + r.id] = { w: r.w, h: r.h, qty: r.qty, supplier: 'Remnant ' + r.code };
+            });
+            pick.appendChild(grp);
+            var best = rems[0], msg = document.createElement('span');
+            msg.innerHTML = '<i class="bi bi-lightbulb me-1"></i>Recommended remnant: <b></b> · ' + num(best.w) + '" × ' + num(best.h) + '" · ' + (best.fits >= best.total ? 'all ' + best.total + ' pieces fit' : 'only ' + best.fits + ' of ' + best.total + ' pieces fit, the rest need another sheet') + (best.where ? ' · ' + best.where : '');
+            msg.querySelector('b').textContent = best.code;
+            var use = document.createElement('button'); use.type = 'button'; use.className = 'btn btn-gt btn-sm'; use.textContent = 'Use ' + best.code;
+            use.onclick = function () { pick.value = 'r' + best.id; pick.dispatchEvent(new w.Event('change', { bubbles: true })); };
+            remBox.append(msg, use);
+        }
+        if (pick && sheets.length) { pick.selectedIndex = 0; pick.dispatchEvent(new w.Event('change', { bubbles: true })); }
+        else if (pick && rems.length) { pick.value = 'r' + rems[0].id; pick.dispatchEvent(new w.Event('change', { bubbles: true })); }
+        else d.getElementById('buildBtn').click();
+        // Download file in the export preview moves the exported glasses to "In production".
+        var form = box.querySelector('.gt-send-opt');
+        w.gtOnExported = function (codes, sheets, plan) {
+            var fd = new FormData(form); codes.forEach(function (c) { fd.append('codes[]', c); }); if (sheets) fd.append('sheets', sheets);
+            // Which pieces make up each sheet, so cutting them all takes the sheet from Glass Sheets.
+            if (plan) { fd.append('plans', JSON.stringify(plan.plans || [])); fd.append('sheet_id', plan.sheetId || ''); }
+            fetch(form.action.replace(/optimizer$/, 'exported'), { method: 'POST', body: fd, credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' } })
+                .then(function (r) { return r.json(); })
+                .then(function (d) {
+                    if (d.csrf) document.querySelectorAll('input[name="' + d.csrf.name + '"]').forEach(function (i) { i.value = d.csrf.hash; });
+                    if (d.ok) location.reload();
+                })
+                .catch(function () { oops('The file was downloaded, but the status could not be updated.'); });
+        };
+        loaded.textContent = '· ' + box.dataset.box;
+        return true;
+    }
+    document.querySelectorAll('.gt-send-opt').forEach(function (form) {
+        form.addEventListener('submit', function (e) {
+            e.preventDefault();
+            var box = form.closest('.gt-box');
+            if (!fill(box)) { oops('The optimizer is still loading. Try again in a moment.'); return; }
+            if (window.innerWidth < 1200) frame.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            fetch(form.action, { method: 'POST', body: new FormData(form), credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' } })
+                .then(function (r) { return r.json(); })
+                .then(function (d) {
+                    if (d.csrf) document.querySelectorAll('input[name="' + d.csrf.name + '"]').forEach(function (i) { i.value = d.csrf.hash; });
+                    if (!d.ok) { oops(d.error); return; }
+                    var s = box.querySelector('.gt-box-sent'); s.hidden = false; s.querySelector('span').textContent = d.sent;
+                    GTToast.show(d.message);
+                })
+                .catch(function () { oops('Could not reach the server.'); });
+        });
+    });
+})();
+</script>
+<?= $this->endSection() ?>

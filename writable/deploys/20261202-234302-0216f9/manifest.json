@@ -1,0 +1,47 @@
+{
+    "id": "20261202-234302-0216f9",
+    "name": "2026-12-02-migraciones-desde-deploy.zip",
+    "status": "applied",
+    "uploaded_at": "2026-12-02 23:43:02",
+    "user": "Administrator",
+    "files": [
+        {
+            "path": "app/Config/Routes.php",
+            "key": "f0",
+            "size": 14605,
+            "exists": true,
+            "same": false,
+            "backup": true
+        },
+        {
+            "path": "app/Controllers/Deploy.php",
+            "key": "f1",
+            "size": 21330,
+            "exists": true,
+            "same": false,
+            "backup": true
+        },
+        {
+            "path": "app/Views/deploy/index.php",
+            "key": "f2",
+            "size": 5640,
+            "exists": true,
+            "same": false,
+            "backup": true
+        },
+        {
+            "path": "app/Views/deploy/show.php",
+            "key": "f3",
+            "size": 7353,
+            "exists": true,
+            "same": false,
+            "backup": true
+        }
+    ],
+    "refused": [],
+    "sql": [],
+    "migrations": false,
+    "applied_at": "2026-12-02 23:45:32",
+    "applied_by": "Administrator",
+    "notes": []
+}
